@@ -46,6 +46,8 @@ export interface TaskNode {
   acceptanceCriteria?: string;
   status: TaskStatus;
   assignedWorkerId?: string;
+  modelUsed?: string;
+  providerUsed?: string;
   attempt: number;
   attemptId?: string;
   maxAttempts: number;
@@ -178,6 +180,8 @@ export interface WorkerTransaction {
   workerId: string;
   taskId: string;
   attemptId?: string;
+  modelUsed?: string;
+  providerUsed?: string;
   snapshotVersion: number;
   commitVersion?: number;
   status: TransactionStatus;

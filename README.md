@@ -87,6 +87,29 @@ flowchart TB
 
 ---
 
+## 📊 A/B 量化 Benchmark（20 并发实测对比）
+
+为了用硬数据验证无锁 MVCC/OCC + 跨文件契约校验 + 因果最小局部回滚的实际收益，`dsh-safe-swarm` 内置了**零 API 费用、100% 确定性可复现**的真实磁盘 Benchmark 套件（5 类高并发多智能体场景，累计 **94 Worker 并发任务**，单场景最高 **20 并发**，完整报告见 [`benchmarks/RESULTS.md`](./benchmarks/RESULTS.md)）：
+
+| 对比模式 | 静默破坏数 / 破坏率 | 跨文件/导出签名破坏拦截率 | 返工浪费 Token（相对全量重跑节省） | 任务通过率 | 平均模拟并行轮次 | 物理磁盘回滚 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Baseline A: 无保护并发 | 17/17 (100.0%) | 0/4 (0.0%) | 0 *(未检测不重跑)* | 77/94 (81.9%) | 1.8 | 0 |
+| Baseline B: 文件锁 + 全量重跑 | 11/17 (64.7%) | 0/4 (0.0%) | 116,000 *(基线 0.0%)* | 83/94 (88.3%) | 3.6 | 0 |
+| **Treatment C: `dsh-safe-swarm`** | **0/17 (0.0%)** | **4/4 (100.0%)** | **45,200 (节省 61.0%)** | **94/94 (100.0%)** | **2.8** | **17 次** |
+
+- **0% 静默破坏（0/17）**：在「买咖啡防误删」「JSON/YAML 配置键防删」「跨文件 TS/Python 签名破坏」「多跳因果污染」「20 并发混合冲刺」全部 5 类场景中实现 0 处静默数据破坏与 **100.0% 任务通过率（94/94）**，触发 17 次哈希校验物理磁盘回滚。
+- **100% 跨文件签名拦截（4/4 vs 文件锁 0/4）**：当提供方与调用方并发修改不同文件时，粗粒度文件锁因路径互不相交拦截率为 0.0%，而 `dsh-safe-swarm` 基于 AST 契约校验全部精准拦截。
+- **最高节省 85.0% 返工 Token**：在 20 并发多跳因果污染链（W4：1 上游 + 2 下游 + 17 独立任务）中，仅重跑受污染的 3 个任务（9,000 vs 全量重跑 60,000 Token，节省 **85.0%**）；20 并发混合冲刺（W5）节省 **70.0%**，全量综合节省 **61.0%**。
+
+一键复现命令：
+
+```bash
+npm run benchmark   # 运行完整 A/B 实测并刷新 benchmarks/RESULTS.md
+npm test            # 包含 5 项 Benchmark 硬指标断言在内的全量自动化测试
+```
+
+---
+
 ## 🆚 与传统 `dsh-agent-teams` 编排方案的差异
 
 | 维度 | 传统 `dsh-agent-teams` / 群聊模式 | `dsh-safe-swarm`（本项目） |
@@ -122,11 +145,16 @@ dsh-safe-swarm/
 │       ├── tools.ts              # Supervisor & Worker 编排工具定义
 │       └── http-routes.ts        # HTTP/SSE API 与 16-Worker 零成本仿真接口
 ├── client/
-│   ├── index.ts                  # DSH 桌面端战情大盘面板（try/catch 防白屏保护）
+│   ├── index.ts                  # DSH 桌面端战情大盘面板（按角色模型路由 / 任务详情抽屉 / 一键中止）
 │   └── standalone.html           # 独立浏览器战情大盘（支持直开预览与本地仿真）
+├── benchmarks/
+│   ├── scenarios.ts              # 5 类高并发真实磁盘 A/B 基准场景（最高 20 并发）
+│   ├── run-ab-benchmark.ts       # 可复现 Benchmark 运行器与 Markdown 报告生成器
+│   └── RESULTS.md                # 实测量化 A/B 报告
 └── test/
     ├── mvcc.test.ts              # 买咖啡防误删 / 跨文件签名破坏 / 因果级联回滚单测
-    └── bridge.test.ts            # ToolGuard / 调度器 / HTTP & SSE 集成测试
+    ├── bridge.test.ts            # ToolGuard / 按角色路由 / 一键中止 / 任务详情 API 集成测试
+    └── benchmark.test.ts         # Benchmark 0% 破坏 / 100% 跨文件拦截 / >=60% 省 Token 断言
 ```
 
 ---
@@ -228,19 +256,21 @@ npm test
 
 ---
 
-## 🗺️ Roadmap
+## 🗺️ Roadmap & 版本亮点
 
-- **v0.1（当前版本）**：
+- **v0.2.0（当前版本）**：
+  - **可复现 A/B 量化 Benchmark（`npm run benchmark`）**：5 类最高 20 并发真实磁盘工作负载实测对比（0% 静默破坏、100% 跨文件签名拦截、最高 85% / 综合 61% 返工 Token 节省）；
+  - **按角色分层模型路由（`roleRoutes`）**：在「⚙ 插件设置」中为 `编码 builder` / `调研 researcher` / `验收 reviewer` 分别绑定专属模型与提供商，保存后免重启立即热生效；
+  - **任务详情抽屉（Task Inspector Drawer）**：点击泳道任意任务卡片即可滑出侧边详情抽屉，查看任务描述、实际路由模型、Attempt 执行历史、ReadSet/WriteSet 文件清单、名下受保护产物、冲突与因果回滚详情，并支持乐观锁内联重跑；
+  - **顶部一键「⏹ 中止运行」**：运行中/规划中状态支持带内联二次确认的一键安全中止（`POST /api/runs/:runId/abort`），物理排空所有活跃 Worker 并记录审计状态。
+- **v0.1**：
   - 无锁 MVCC/OCC 事务引擎、Protected Artifact Ledger 与跨文件 TS/JS/JSON/YAML/Python 契约校验；
   - 因果最小局部回滚 + 写前快照安全物理磁盘回滚（`DISK_ROLLBACK`）；
   - 物理 Drain + `txId`/`attemptId` 围栏、`.owner` 排他锁、尾行修复与启动孤儿恢复；
   - 结构化错误分类、双时钟看门狗、Provider 断路器与 `swarm_wait` 游标等待工具；
   - 全中文浅/深色自适应战情大盘 + 内置「⚙ 插件设置」热更新弹窗。
-- **v0.2（计划中）**：
-  - 前端设置面板支持可视化编辑按角色分流的 `roleRoutes`（如 `coder` / `researcher` / `reviewer` 绑定不同模型与多级 Fallback 链）；
-  - 产物留痕面板支持在线查看 Unified Diff 与一键 Supervisor 特权解锁（`swarm_override_artifact`）；
-  - 增强端到端成本统计与“异构蜂群 vs 全量强模型”实时省钱比仪表盘。
 - **v0.3（展望）**：
+  - 产物留痕面板支持在线查看 Unified Diff 与一键 Supervisor 特权解锁（`swarm_override_artifact`）；
   - 可选 Git Worktree 物理隔离后端（与无锁 MVCC 事务引擎互补，面向超大型仓库并发重构）；
   - 更丰富的语言契约提取器（Go / Rust / Java）与跨 Run 历史回放视图。
 

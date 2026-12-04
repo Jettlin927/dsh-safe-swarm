@@ -26,6 +26,7 @@ import type {
   ConflictReport,
   ModelRouteSpec,
   RoleRouteConfig,
+  RunRecord,
   SafeSwarmConfig,
   TaskNode,
 } from '../types.js';
@@ -89,6 +90,16 @@ export interface DispatchOptions {
   cwd?: string;
   maxConcurrency?: number;
   sandboxCeiling?: SandboxCeilingMode;
+}
+
+export interface AbortRunResult {
+  runId: string;
+  status: 'aborted';
+  reason: string;
+  drainedWorkers: number;
+  abortedTaskIds: string[];
+  abortedTxIds: string[];
+  run: RunRecord;
 }
 
 interface ActiveWorkerHandle {
@@ -363,6 +374,7 @@ export class WorkerPoolScheduler {
   private readonly providerCircuits = new Map<string, ProviderCircuitState>();
   private readonly pendingNotifications = new Map<string, string[]>(); // runId -> buffered lines
   private readonly notifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly abortingRuns = new Set<string>();
   private readonly disposers: Disposer[] = [];
 
   private maxConcurrency: number;
@@ -657,6 +669,18 @@ export class WorkerPoolScheduler {
     }
   }
 
+  private lookupRoleRoute(role?: string): RoleRouteConfig | undefined {
+    if (!role) return undefined;
+    const direct = this.roleRoutes[role];
+    if (direct) return direct;
+    const lower = role.toLowerCase();
+    if (this.roleRoutes[lower]) return this.roleRoutes[lower];
+    for (const [k, v] of Object.entries(this.roleRoutes)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+    return undefined;
+  }
+
   /**
    * Resolve primary worker model route following strict priority:
    * `explicit > roleRoutes[role] > config > parent` (never splitting model IDs on `/`).
@@ -673,7 +697,7 @@ export class WorkerPoolScheduler {
         reasoningEffort: explicit.reasoningEffort,
       };
     }
-    const roleCfg = role ? this.roleRoutes[role] : undefined;
+    const roleCfg = this.lookupRoleRoute(role);
     if (roleCfg?.model) {
       return {
         provider: explicit?.provider ?? roleCfg.provider,
@@ -717,7 +741,7 @@ export class WorkerPoolScheduler {
       candidates.push({ ...route });
     };
 
-    const roleCfg = task.role ? this.roleRoutes[task.role] : undefined;
+    const roleCfg = this.lookupRoleRoute(task.role);
     if (roleCfg?.fallbacks) {
       for (const fb of roleCfg.fallbacks) addCandidate(fb);
     }
@@ -1042,10 +1066,114 @@ export class WorkerPoolScheduler {
   }
 
   /**
+   * One-click abort for an active run:
+   * - Stops any future wave dispatch / retry backoff timers for this run
+   * - Physically drains & cancels all active workers belonging to `runId`
+   * - Marks active/validating transactions as `aborted`
+   * - Marks pending/ready/running/conflict_rerun tasks in `runId` as `failed`
+   * - Marks run status as `aborted` (emitting `RUN_STATUS_CHANGED` SSE event) and flushes ledger
+   */
+  async abortRun(runId: string, reason = 'Run aborted by user'): Promise<AbortRunResult> {
+    const run = this.ledger.getRun(runId);
+    if (!run) {
+      throw new Error(`Run not found: ${runId}`);
+    }
+
+    this.abortingRuns.add(runId);
+
+    // Clear pending notification timers/buffers for this run
+    const notifyTimer = this.notifyTimers.get(runId);
+    if (notifyTimer) {
+      clearTimeout(notifyTimer);
+      this.notifyTimers.delete(runId);
+    }
+    this.pendingNotifications.delete(runId);
+
+    // Clear any scheduled backoff retry timers belonging to this run
+    for (const taskId of Array.from(this.retryTimers.keys())) {
+      const t = this.ledger.getTask(taskId, runId);
+      if (t) {
+        this.clearRetryTimer(taskId);
+      }
+    }
+
+    // Physically drain all active workers belonging to this run
+    const runHandles = Array.from(this.activeWorkers.values()).filter((h) => h.runId === runId);
+    const drainPromises: Promise<void>[] = [];
+    for (const handle of runHandles) {
+      handle.settled = true;
+      this.clearWatchdogs(handle);
+      drainPromises.push(this.drainAndReleaseHandle(handle, reason));
+    }
+    await Promise.all(drainPromises);
+
+    // Abort any active or validating transactions for this run
+    const now = Date.now();
+    const abortedTxIds: string[] = [];
+    for (const tx of this.ledger.listTransactions(runId)) {
+      if (tx.status === 'active' || tx.status === 'validating') {
+        tx.status = 'aborted';
+        tx.endedAt = now;
+        this.ledger.saveTransaction(tx, true);
+        abortedTxIds.push(tx.txId);
+      }
+    }
+
+    // Mark all non-terminal tasks in this run as failed with abort reason
+    const abortedTaskIds: string[] = [];
+    for (const task of this.ledger.listTasks(runId)) {
+      if (
+        task.status === 'pending' ||
+        task.status === 'ready' ||
+        task.status === 'running' ||
+        task.status === 'conflict_rerun'
+      ) {
+        this.ledger.updateTaskStatus(
+          task.taskId,
+          'failed',
+          { errorMessage: reason },
+          runId
+        );
+        abortedTaskIds.push(task.taskId);
+      }
+    }
+
+    const updatedRun = this.ledger.updateRunStatus(runId, 'aborted', {
+      reason,
+      drainedWorkers: runHandles.length,
+      abortedTaskIds,
+      abortedTxIds,
+    });
+    this.ledger.flush();
+    this.abortingRuns.delete(runId);
+
+    const waiters = this.runIdleWaiters.get(runId);
+    if (waiters) {
+      this.runIdleWaiters.delete(runId);
+      for (const resolve of waiters) resolve();
+    }
+
+    return {
+      runId,
+      status: 'aborted',
+      reason,
+      drainedWorkers: runHandles.length,
+      abortedTaskIds,
+      abortedTxIds,
+      run: updatedRun,
+    };
+  }
+
+  /**
    * Pump queued ready/conflict_rerun tasks up to `maxConcurrency`, respecting
    * backoff timers and optional wave stagger (`spawnStaggerMs`).
    */
   private pump(runId: string): string[] {
+    if (this.abortingRuns.has(runId)) return [];
+    const run = this.ledger.getRun(runId);
+    if (!run || run.status === 'aborted' || run.status === 'completed' || run.status === 'failed') {
+      return [];
+    }
     const dispatched: string[] = [];
     const readyTasks = this.ledger.getReadyTasks(runId);
     const now = Date.now();
@@ -1123,6 +1251,9 @@ export class WorkerPoolScheduler {
     this.armWatchdogs(handle);
 
     const routes = this.resolveCandidateRoutes(task, opts);
+    if (routes[0]?.model) {
+      this.recordResolvedModel(runId, task.taskId, tx.txId, routes[0].model, routes[0].provider);
+    }
     const prompt = this.buildWorkerPrompt(task, workerId, tx.txId, snapshotVersion);
 
     const startActivationNow = () => {
@@ -1216,6 +1347,7 @@ export class WorkerPoolScheduler {
 
       const subagentProvider = resolveSubagentProvider();
       const llmProvider = await resolveLlmProviderForModel(route.provider, route.model);
+      this.recordResolvedModel(handle.runId, handle.taskId, handle.txId, route.model, llmProvider ?? route.provider);
       // Keep agentOptions strictly free of `undefined` values so DSH v4 lossless JSON checks pass
       const agentOptions: { provider?: string; model?: string; reasoningEffort?: string } = {
         model: route.model,
@@ -1787,6 +1919,31 @@ export class WorkerPoolScheduler {
       },
       agent ?? handle.agent
     );
+  }
+
+  private recordResolvedModel(
+    runId: string,
+    taskId: string,
+    txId: string,
+    modelUsed: string,
+    providerUsed?: string
+  ): void {
+    const task = this.ledger.getTask(taskId, runId);
+    if (task) {
+      task.modelUsed = modelUsed;
+      if (providerUsed) {
+        task.providerUsed = providerUsed;
+      }
+      task.updatedAt = Date.now();
+    }
+    const tx = this.ledger.getTransaction(txId);
+    if (tx) {
+      tx.modelUsed = modelUsed;
+      if (providerUsed) {
+        tx.providerUsed = providerUsed;
+      }
+      this.ledger.saveTransaction(tx, false);
+    }
   }
 
   private releaseHandle(handle: ActiveWorkerHandle): void {

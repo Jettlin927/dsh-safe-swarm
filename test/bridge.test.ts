@@ -1343,4 +1343,283 @@ describe('dsh-safe-swarm DSH Bridge & Scheduler', () => {
       runtime.dispose();
     }
   });
+
+  it('v0.2.0: persists roleRoutes via /api/config, dispatches per-role models, and records modelUsed on TaskNode & WorkerTransaction', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'safe-swarm-role-routes-'));
+    const mock1 = createMockDshContext();
+    const runtime1 = createSafeSwarmRuntime(mock1.ctx, {
+      storageDir: tempDir,
+      inMemoryOnly: false,
+      workerModel: 'deepseek-chat',
+      maxConcurrency: 4,
+      spawnStaggerMs: 0,
+    });
+
+    const server = http.createServer((req, res) => {
+      void runtime1.httpRoutes.handleRequest(req, res);
+    });
+
+    try {
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as { port: number };
+      const base = `http://127.0.0.1:${port}/dsh-safe-swarm`;
+
+      // 1. POST /api/config with roleRoutes
+      const postRes = await fetch(`${base}/api/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: `http://127.0.0.1:${port}` },
+        body: JSON.stringify({
+          workerModel: 'deepseek-chat',
+          roleRoutes: {
+            builder: { provider: 'deepseek', model: 'deepseek-coder' },
+            researcher: { provider: 'openai', model: 'gpt-4o-mini' },
+            reviewer: { provider: 'deepseek', model: 'deepseek-reasoner' },
+          },
+        }),
+      });
+      assert.equal(postRes.status, 200);
+      const postJson = (await postRes.json()) as any;
+      assert.equal(postJson.ok, true);
+      assert.equal(postJson.config.roleRoutes.builder.model, 'deepseek-coder');
+      assert.equal(postJson.config.roleRoutes.researcher.model, 'gpt-4o-mini');
+      assert.equal(postJson.config.roleRoutes.reviewer.model, 'deepseek-reasoner');
+
+      // 2. GET /api/config returns persisted roleRoutes
+      const getRes = await fetch(`${base}/api/config`);
+      assert.equal(getRes.status, 200);
+      const getJson = (await getRes.json()) as any;
+      assert.equal(getJson.ok, true);
+      assert.deepEqual(getJson.config.roleRoutes, {
+        builder: { provider: 'deepseek', model: 'deepseek-coder' },
+        researcher: { provider: 'openai', model: 'gpt-4o-mini' },
+        reviewer: { provider: 'deepseek', model: 'deepseek-reasoner' },
+      });
+
+      // 3. Dispatch tasks with different roles -> verify model routing + modelUsed tracking
+      const run = runtime1.ledger.createRun({ goal: 'Role-based model routing test' });
+      runtime1.ledger.registerTasks(run.runId, [
+        { taskId: 'R1', title: 'Build feature', description: 'Code it', role: 'builder' },
+        { taskId: 'R2', title: 'Research API', description: 'Read docs', role: 'researcher' },
+        { taskId: 'R3', title: 'Review PR', description: 'Check diff', role: 'reviewer' },
+        { taskId: 'R4', title: 'Generic work', description: 'Fallback to workerModel', role: 'worker' },
+      ]);
+      runtime1.scheduler.dispatchRun(run.runId);
+      await runtime1.scheduler.waitForRunIdle(run.runId);
+
+      const t1 = runtime1.ledger.getTask('R1', run.runId)!;
+      const t2 = runtime1.ledger.getTask('R2', run.runId)!;
+      const t3 = runtime1.ledger.getTask('R3', run.runId)!;
+      const t4 = runtime1.ledger.getTask('R4', run.runId)!;
+      assert.equal(t1.modelUsed, 'deepseek-coder');
+      assert.equal(t1.providerUsed, 'deepseek');
+      assert.equal(t2.modelUsed, 'gpt-4o-mini');
+      assert.equal(t2.providerUsed, 'openai');
+      assert.equal(t3.modelUsed, 'deepseek-reasoner');
+      assert.equal(t3.providerUsed, 'deepseek');
+      assert.equal(t4.modelUsed, 'deepseek-chat');
+
+      // Also verify WorkerTransaction records modelUsed
+      const txs = runtime1.ledger.listTransactions(run.runId);
+      assert.equal(txs.find((tx) => tx.taskId === 'R1')?.modelUsed, 'deepseek-coder');
+      assert.equal(txs.find((tx) => tx.taskId === 'R2')?.modelUsed, 'gpt-4o-mini');
+      assert.equal(txs.find((tx) => tx.taskId === 'R3')?.modelUsed, 'deepseek-reasoner');
+      assert.equal(txs.find((tx) => tx.taskId === 'R4')?.modelUsed, 'deepseek-chat');
+
+      // Verify explicit dispatch workerRoute still overrides roleRoutes
+      const explicitRoute = runtime1.scheduler.resolveModelRoute(
+        { model: 'explicit-override', provider: 'custom' },
+        undefined,
+        'builder'
+      );
+      assert.equal(explicitRoute.model, 'explicit-override');
+      assert.equal(explicitRoute.provider, 'custom');
+
+      // 4. Restart runtime against same storageDir -> roleRoutes must reload from config.json
+      server.close();
+      runtime1.dispose();
+
+      const mock2 = createMockDshContext();
+      const runtime2 = createSafeSwarmRuntime(mock2.ctx, {
+        storageDir: tempDir,
+        inMemoryOnly: false,
+        workerModel: 'deepseek-chat',
+      });
+      try {
+        const resolvedAfterRestart = runtime2.scheduler.resolveModelRoute(undefined, undefined, 'researcher');
+        assert.equal(resolvedAfterRestart.model, 'gpt-4o-mini');
+        assert.equal(resolvedAfterRestart.provider, 'openai');
+      } finally {
+        runtime2.dispose();
+      }
+    } finally {
+      server.close();
+      runtime1.dispose();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('v0.2.0: POST /api/runs/:runId/abort physically drains active workers, fails remaining tasks, aborts run, and emits SSE event', async () => {
+    const mock = createMockDshContext();
+    const runtime = createSafeSwarmRuntime(mock.ctx, {
+      inMemoryOnly: true,
+      maxConcurrency: 2,
+      spawnStaggerMs: 0,
+    });
+
+    const server = http.createServer((req, res) => {
+      void runtime.httpRoutes.handleRequest(req, res);
+    });
+
+    const abortedSignals: string[] = [];
+    let drainedCount = 0;
+
+    mock.setActivationHandler(async (spec) => {
+      let resolveResult!: (v: unknown) => void;
+      const result = new Promise<unknown>((resolve) => {
+        resolveResult = resolve;
+      });
+      const label = spec.label ?? 'unknown';
+      spec.signal?.addEventListener('abort', () => {
+        abortedSignals.push(label);
+        setTimeout(() => {
+          drainedCount += 1;
+          resolveResult('aborted');
+        }, 20);
+      });
+      return {
+        sessionId: `sess_${abortedSignals.length}_${Date.now()}`,
+        result,
+        abort: () => {
+          // Physical drain settles asynchronously via spec.signal abort listener above
+        },
+      };
+    });
+
+    try {
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as { port: number };
+      const base = `http://127.0.0.1:${port}/dsh-safe-swarm`;
+
+      const run = runtime.ledger.createRun({ goal: 'Abortable swarm run' });
+      runtime.ledger.registerTasks(run.runId, [
+        { taskId: 'A1', title: 'Active 1', description: 'Running worker 1' },
+        { taskId: 'A2', title: 'Active 2', description: 'Running worker 2' },
+        { taskId: 'A3', title: 'Queued 3', description: 'Ready in queue' },
+        { taskId: 'A4', title: 'Pending 4', description: 'Depends on A1', deps: ['A1'] },
+      ]);
+
+      const emittedEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
+      const unsub = runtime.ledger.subscribe((ev) => {
+        emittedEvents.push({ type: ev.type, payload: ev.payload });
+      });
+
+      runtime.scheduler.dispatchRun(run.runId);
+      // Wait briefly so A1 & A2 enter active activation
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(runtime.scheduler.getActiveWorkerCount(), 2);
+
+      // Foreign origin must be rejected (403)
+      const forbiddenRes = await fetch(`${base}/api/runs/${run.runId}/abort`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: JSON.stringify({ reason: 'Malicious abort' }),
+      });
+      assert.equal(forbiddenRes.status, 403);
+
+      // Valid localhost abort
+      const abortRes = await fetch(`${base}/api/runs/${run.runId}/abort`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: `http://127.0.0.1:${port}` },
+        body: JSON.stringify({ reason: 'User clicked Abort Run' }),
+      });
+      assert.equal(abortRes.status, 200);
+      const abortJson = (await abortRes.json()) as any;
+      assert.equal(abortJson.ok, true);
+      assert.equal(abortJson.runId, run.runId);
+      assert.equal(abortJson.status, 'aborted');
+      assert.equal(abortJson.reason, 'User clicked Abort Run');
+      assert.equal(abortJson.drainedWorkers, 2);
+      assert.equal(runtime.scheduler.getActiveWorkerCount(), 0);
+      assert.equal(abortedSignals.length, 2);
+      assert.equal(drainedCount, 2);
+
+      // Verify run & all tasks transitioned cleanly
+      assert.equal(runtime.ledger.getRun(run.runId)?.status, 'aborted');
+      for (const tid of ['A1', 'A2', 'A3', 'A4']) {
+        const t = runtime.ledger.getTask(tid, run.runId)!;
+        assert.equal(t.status, 'failed');
+        assert.equal(t.errorMessage, 'User clicked Abort Run');
+      }
+
+      // Verify RUN_STATUS_CHANGED SSE event emitted with status='aborted'
+      const abortEvt = emittedEvents.find(
+        (e) => e.type === 'RUN_STATUS_CHANGED' && e.payload.status === 'aborted'
+      );
+      assert.ok(abortEvt, 'Expected RUN_STATUS_CHANGED event with status=aborted');
+      assert.equal(abortEvt?.payload.reason, 'User clicked Abort Run');
+      unsub();
+
+      // Unknown runId returns 404
+      const notFoundRes = await fetch(`${base}/api/runs/run_does_not_exist/abort`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: `http://127.0.0.1:${port}` },
+        body: JSON.stringify({}),
+      });
+      assert.equal(notFoundRes.status, 404);
+    } finally {
+      server.close();
+      runtime.dispose();
+    }
+  });
+
+  it('v0.2.0: GET /api/tasks/:taskId returns full inspector detail (task, transactions, artifacts, conflicts, causalDownstream)', async () => {
+    const mock = createMockDshContext();
+    const runtime = createSafeSwarmRuntime(mock.ctx, {
+      inMemoryOnly: true,
+      maxConcurrency: 4,
+      spawnStaggerMs: 0,
+    });
+
+    const server = http.createServer((req, res) => {
+      void runtime.httpRoutes.handleRequest(req, res);
+    });
+
+    try {
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as { port: number };
+      const base = `http://127.0.0.1:${port}/dsh-safe-swarm`;
+
+      // Run the built-in 16-worker demo simulation to populate conflicts, artifacts, and causal edges
+      const demo = await runtime.httpRoutes.runDemoSimulation({ fast: true });
+
+      // Inspect T04-order-service (which had an AST contract conflict + causal rollback of T05 + retry commit)
+      const detailRes = await fetch(`${base}/api/tasks/T04-order-service?runId=${encodeURIComponent(demo.runId)}`);
+      assert.equal(detailRes.status, 200);
+      const detail = (await detailRes.json()) as any;
+      assert.equal(detail.ok, true);
+      assert.equal(detail.task.taskId, 'T04-order-service');
+      assert.equal(detail.task.status, 'committed');
+      assert.ok(Array.isArray(detail.transactions) && detail.transactions.length >= 2);
+      assert.ok(detail.transactions.some((tx: any) => tx.readSet.length > 0 && tx.writeSet.length > 0));
+      assert.ok(Array.isArray(detail.artifacts) && detail.artifacts.length >= 1);
+      assert.ok(Array.isArray(detail.conflicts) && detail.conflicts.length >= 1);
+      assert.ok(Array.isArray(detail.causalDownstream) && detail.causalDownstream.length >= 1);
+      assert.equal(detail.causalDownstream[0].toTaskId, 'T05-invoice-service');
+
+      // Inspect without ?runId (defaults to active run)
+      const activeRes = await fetch(`${base}/api/tasks/T01-buy-coffee`);
+      assert.equal(activeRes.status, 200);
+      const activeDetail = (await activeRes.json()) as any;
+      assert.equal(activeDetail.ok, true);
+      assert.equal(activeDetail.task.taskId, 'T01-buy-coffee');
+      assert.ok(activeDetail.artifacts.some((a: any) => a.path === 'desk/coffee.json' && a.status === 'protected'));
+
+      // Unknown task returns 404
+      const missingRes = await fetch(`${base}/api/tasks/NO_SUCH_TASK`);
+      assert.equal(missingRes.status, 404);
+    } finally {
+      server.close();
+      runtime.dispose();
+    }
+  });
 });

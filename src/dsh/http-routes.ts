@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import type { OccEngine } from '../mvcc/occ-engine.js';
 import { StaleAttemptError, type RegisterTaskInput, type SwarmLedger } from '../store/ledger.js';
 import { sha256 } from '../store/ledger.js';
-import type { SwarmEvent } from '../types.js';
+import type { RoleRouteConfig, SwarmEvent } from '../types.js';
 import type {
   Disposer,
   DshConnectionService,
@@ -44,6 +44,7 @@ export interface LiveConfigSnapshot {
   workerProvider: string;
   fallbackModel: string;
   fallbackProvider: string;
+  roleRoutes: Record<string, RoleRouteConfig>;
   maxConcurrency: number;
   maxAttemptsPerTask: number;
   maxWorkerTurns: number;
@@ -660,6 +661,84 @@ export function registerSwarmHttpRoutes(deps: HttpRoutesDeps): HttpRoutesHandle 
         }
         sendJson(res, 404, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
+      return;
+    }
+
+    // 3b. POST /dsh-safe-swarm/api/runs/:runId/abort
+    if (
+      method === 'POST' &&
+      pathname.startsWith(`${ROUTE_PREFIX}/api/runs/`) &&
+      pathname.endsWith('/abort')
+    ) {
+      const rawRunId = pathname.slice(
+        `${ROUTE_PREFIX}/api/runs/`.length,
+        pathname.length - '/abort'.length
+      );
+      const runId = decodeURIComponent(rawRunId).trim();
+      if (!runId || runId.includes('/')) {
+        sendJson(res, 400, { ok: false, error: 'Missing or invalid runId' });
+        return;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const status = err instanceof PayloadTooLargeError ? 413 : 400;
+        sendJson(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        return;
+      }
+      const reason =
+        typeof body.reason === 'string' && body.reason.trim()
+          ? body.reason.trim()
+          : 'Run aborted from dashboard';
+      try {
+        const result = await scheduler.abortRun(runId, reason);
+        sendJson(res, 200, {
+          ok: true,
+          ...result,
+          snapshot: ledger.getStateSnapshot(runId),
+        });
+      } catch (err) {
+        sendJson(res, 404, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    // 3c. GET /dsh-safe-swarm/api/tasks/:taskId
+    if (method === 'GET' && pathname.startsWith(`${ROUTE_PREFIX}/api/tasks/`)) {
+      const rawTaskId = pathname.slice(`${ROUTE_PREFIX}/api/tasks/`.length);
+      const taskId = decodeURIComponent(rawTaskId).trim();
+      if (!taskId) {
+        sendJson(res, 400, { ok: false, error: 'Missing taskId' });
+        return;
+      }
+      const requestedRunId = url.searchParams.get('runId') ?? undefined;
+      const task = ledger.getTask(taskId, requestedRunId);
+      if (!task) {
+        sendJson(res, 404, { ok: false, error: `Task not found: ${taskId}` });
+        return;
+      }
+      const transactions = ledger
+        .listTransactions(task.runId)
+        .filter((tx) => tx.taskId === task.taskId);
+      const artifacts = ledger
+        .listArtifacts(task.runId, true)
+        .filter((art) => art.taskId === task.taskId);
+      const conflicts = transactions
+        .filter((tx) => tx.conflictReport !== undefined)
+        .map((tx) => tx.conflictReport!);
+      const allEdges = ledger.listCausalEdges(task.runId);
+      const causalDownstream = allEdges.filter((e) => e.fromTaskId === task.taskId);
+      const causalUpstream = allEdges.filter((e) => e.toTaskId === task.taskId);
+      sendJson(res, 200, {
+        ok: true,
+        task,
+        transactions,
+        artifacts,
+        conflicts,
+        causalDownstream,
+        causalUpstream,
+      });
       return;
     }
 

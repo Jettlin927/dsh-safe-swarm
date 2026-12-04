@@ -1,7 +1,7 @@
 {
   "name": "dsh-safe-swarm",
   "description": "Lock-free MVCC/OCC + Causal Partial Rollback + AST/Config Contract Verification plugin for high-concurrency 15-20 worker swarms in DeepSeek Harness.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "main": "lib/src/index.js",
   "types": "lib/src/index.d.ts",
@@ -34,7 +34,8 @@
     "build:client": "node scripts/build-client.mjs",
     "test": "npm run build && node --test \"lib/test/*.test.js\"",
     "test:mvcc": "npm run build && node --test lib/test/mvcc.test.js",
-    "test:bridge": "npm run build && node --test lib/test/bridge.test.js"
+    "test:bridge": "npm run build && node --test lib/test/bridge.test.js",
+    "benchmark": "npm run build && node lib/benchmarks/run-ab-benchmark.js"
   },
   "dependencies": {},
   "peerDependencies": {

@@ -92,6 +92,8 @@ interface WorkerTransaction {
   txId: string;
   workerId: string;
   taskId: string;
+  modelUsed?: string;
+  providerUsed?: string;
   snapshotVersion: number;
   commitVersion?: number;
   status: TransactionStatus;
@@ -106,10 +108,16 @@ interface WorkerTransaction {
 interface TaskNode {
   taskId: string;
   title: string;
+  description?: string;
   role: string;
   deps: string[];
+  writeScope?: string[];
+  expectedOutputs?: string[];
+  acceptanceCriteria?: string;
   status: TaskStatus;
   assignedWorkerId?: string;
+  modelUsed?: string;
+  providerUsed?: string;
   attempt: number;
   maxAttempts: number;
   tokensUsed: number;
@@ -178,12 +186,35 @@ interface SwarmStateSnapshot {
   stats: SwarmStats;
 }
 
+interface RoleRouteFallback {
+  model: string;
+  provider?: string;
+  reasoningEffort?: string;
+}
+
+interface RoleRouteConfig {
+  model: string;
+  provider?: string;
+  reasoningEffort?: string;
+  fallbacks?: RoleRouteFallback[];
+}
+
+interface TaskInspectorData {
+  task: TaskNode;
+  transactions: WorkerTransaction[];
+  artifacts: ArtifactRecord[];
+  conflicts: ConflictReport[];
+  causalDownstream: CausalEdge[];
+  causalUpstream: CausalEdge[];
+}
+
 interface EditableConfig {
   supervisorModel: string;
   workerModel: string;
   workerProvider: string;
   fallbackModel: string;
   fallbackProvider: string;
+  roleRoutes: Record<string, RoleRouteConfig>;
   maxConcurrency: number;
   maxAttemptsPerTask: number;
   maxWorkerTurns: number;
@@ -233,6 +264,30 @@ const FILTER_LABELS: Record<LaneFilter, string> = {
   escalated: '已上报',
 };
 
+const ROLE_ROUTE_DEFS: Array<{ key: string; label: string; placeholder: string }> = [
+  { key: 'builder', label: '编码 builder', placeholder: '如 deepseek-coder / qwen3-coder-flash' },
+  { key: 'researcher', label: '调研 researcher', placeholder: '如 qwen-flash / deepseek-chat' },
+  { key: 'reviewer', label: '验收 reviewer', placeholder: '如 deepseek-reasoner' },
+];
+
+const ROLE_LABELS: Record<string, string> = {
+  builder: '编码 builder',
+  coder: '编码 coder',
+  researcher: '调研 researcher',
+  reviewer: '验收 reviewer',
+  cleaner: '清理 cleaner',
+  worker: '通用 worker',
+};
+
+const CONFLICT_KIND_LABELS: Record<string, string> = {
+  read_write_conflict: '读写冲突',
+  write_write_conflict: '写写冲突',
+  protected_artifact_violation: '受保护产物违例',
+  signature_contract_break: '跨文件签名破坏',
+  config_key_deletion: '配置键丢失',
+  missing_output: '缺少声明产物',
+};
+
 const EVENT_LABELS: Record<string, string> = {
   TX_CONFLICT_ABORT: '冲突拦截',
   CAUSAL_ROLLBACK: '因果回滚',
@@ -242,6 +297,7 @@ const EVENT_LABELS: Record<string, string> = {
   ORPHAN_RECOVERED: '孤儿恢复',
   WATCHDOG_TIMEOUT: '看门狗超时',
   CIRCUIT_BREAKER_OPEN: '通道熔断',
+  RUN_STATUS_CHANGED: '运行状态变更',
   TX_COMMITTED: '事务提交',
   RUN_CREATED: '任务启动',
   ARTIFACT_UPDATED: '产物留痕',
@@ -473,6 +529,40 @@ function normalizeAvailableModels(raw: unknown): AvailableModelOption[] {
   return out;
 }
 
+function normalizeRoleRoutes(raw: unknown): Record<string, RoleRouteConfig> {
+  const out: Record<string, RoleRouteConfig> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const roleKey = key.trim().toLowerCase();
+    if (!roleKey || !val || typeof val !== 'object') continue;
+    const rec = val as Record<string, unknown>;
+    const model = String(rec.model ?? '').trim();
+    if (!model) continue;
+    const entry: RoleRouteConfig = { model };
+    const provider = String(rec.provider ?? '').trim();
+    if (provider) entry.provider = provider;
+    const effort = String(rec.reasoningEffort ?? '').trim();
+    if (effort) entry.reasoningEffort = effort;
+    if (Array.isArray(rec.fallbacks)) {
+      const fbs = rec.fallbacks
+        .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+        .map((f) => {
+          const fm = String(f.model ?? '').trim();
+          const fp = String(f.provider ?? '').trim();
+          const fe = String(f.reasoningEffort ?? '').trim();
+          const fb: RoleRouteFallback = { model: fm };
+          if (fp) fb.provider = fp;
+          if (fe) fb.reasoningEffort = fe;
+          return fb;
+        })
+        .filter((f) => Boolean(f.model));
+      if (fbs.length > 0) entry.fallbacks = fbs;
+    }
+    out[roleKey] = entry;
+  }
+  return out;
+}
+
 function normalizeConfig(raw: unknown): EditableConfig {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const stagger = Number(r.spawnStaggerMs ?? 300);
@@ -482,6 +572,7 @@ function normalizeConfig(raw: unknown): EditableConfig {
     workerProvider: String(r.workerProvider ?? ''),
     fallbackModel: String(r.fallbackModel ?? ''),
     fallbackProvider: String(r.fallbackProvider ?? ''),
+    roleRoutes: normalizeRoleRoutes(r.roleRoutes),
     maxConcurrency: Number(r.maxConcurrency ?? 6) || 6,
     maxAttemptsPerTask: Number(r.maxAttemptsPerTask ?? 3) || 3,
     maxWorkerTurns: Number(r.maxWorkerTurns ?? 12) || 12,
@@ -660,6 +751,40 @@ function injectStyles(): void {
       font-size: 12px;
       color: var(--ss-muted);
     }
+    .ss-btn-danger {
+      border-color: var(--ss-err);
+      color: var(--ss-err);
+      background: transparent;
+    }
+    .ss-btn-danger:hover:not(:disabled) {
+      background: var(--ss-fb-err-bg);
+      border-color: var(--ss-err);
+    }
+    .ss-btn-danger-solid {
+      background: var(--ss-err);
+      border-color: transparent;
+      color: #ffffff;
+      font-weight: 600;
+    }
+    .ss-btn-danger-solid:hover:not(:disabled) {
+      background: var(--ss-err);
+      filter: brightness(1.06);
+      border-color: transparent;
+    }
+    .ss-abort-confirm {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 8px;
+      border-radius: 8px;
+      border: 1px solid var(--ss-err);
+      background: var(--ss-fb-err-bg);
+    }
+    .ss-abort-hint {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ss-err);
+    }
 
     /* 顶部 5 张等宽指标卡 */
     .ss-kpis {
@@ -753,7 +878,14 @@ function injectStyles(): void {
       display: flex;
       flex-direction: column;
       gap: 6px;
-      transition: border-color 120ms ease;
+      transition: border-color 120ms ease, background 120ms ease;
+    }
+    .ss-lane-clickable {
+      cursor: pointer;
+    }
+    .ss-lane-clickable:hover {
+      border-color: var(--ss-border-strong);
+      background: var(--ss-hover);
     }
     .ss-lane[data-status="conflict-rerun"] { border-left: 3px solid var(--ss-err); }
     .ss-lane[data-status="committed"] { border-left: 3px solid var(--ss-ok); }
@@ -934,6 +1066,139 @@ function injectStyles(): void {
       padding: 12px 18px;
       border-top: 1px solid var(--ss-border);
     }
+
+    /* 按角色分层模型路由卡片 */
+    .ss-section-box {
+      border: 1px solid var(--ss-border);
+      border-radius: 10px;
+      padding: 11px 12px;
+      background: var(--ss-card);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .ss-section-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--ss-text);
+    }
+    .ss-section-sub {
+      font-size: 11px;
+      color: var(--ss-dim);
+      margin-top: -6px;
+    }
+    .ss-role-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--ss-border);
+    }
+    .ss-role-row:first-of-type {
+      padding-top: 0;
+      border-top: none;
+    }
+    .ss-select-sm {
+      width: auto;
+      max-width: 240px;
+      padding: 3px 8px;
+      font-size: 11.5px;
+    }
+
+    /* 任务详情抽屉 */
+    .ss-drawer-mask {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.38);
+      display: flex;
+      justify-content: flex-end;
+      z-index: 9998;
+    }
+    .ss-drawer {
+      width: 100%;
+      max-width: 510px;
+      height: 100%;
+      background: var(--ss-overlay);
+      border-left: 1px solid var(--ss-border);
+      box-shadow: -12px 0 36px rgba(0, 0, 0, 0.18);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .ss-drawer-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--ss-border);
+      background: var(--ss-surface);
+    }
+    .ss-drawer-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--ss-text);
+      line-height: 1.35;
+    }
+    .ss-drawer-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 6px;
+    }
+    .ss-drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .ss-drawer-sec {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .ss-drawer-sec-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ss-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .ss-drawer-card {
+      background: var(--ss-card);
+      border: 1px solid var(--ss-border);
+      border-radius: 9px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+    }
+    .ss-drawer-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 18px;
+      border-top: 1px solid var(--ss-border);
+      background: var(--ss-surface);
+    }
+    .ss-op-tag {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--ss-hover);
+      color: var(--ss-muted);
+      text-transform: uppercase;
+    }
+    .ss-op-tag.create { background: var(--ss-ok-bg); color: var(--ss-ok); }
+    .ss-op-tag.modify { background: var(--ss-fb-info-bg); color: var(--ss-info); }
+    .ss-op-tag.delete { background: var(--ss-fb-err-bg); color: var(--ss-err); }
   `;
   document.head.appendChild(style);
 }
@@ -953,6 +1218,14 @@ export function mountSafeSwarmDashboard(
   let activeFilter: LaneFilter = 'all';
   let simulating = false;
   let toastMessage = '';
+  let abortConfirming = false;
+  let aborting = false;
+
+  // 任务详情抽屉状态
+  let inspectedTaskId: string | null = null;
+  let inspectorLoading = false;
+  let inspectorError = '';
+  let inspectorData: TaskInspectorData | null = null;
 
   // 内置插件设置弹窗状态
   let settingsOpen = false;
@@ -1069,6 +1342,42 @@ export function mountSafeSwarmDashboard(
                     </div>
                   </div>
 
+                  <div class="ss-section-box">
+                    <div class="ss-section-title">按角色分层模型路由</div>
+                    <div class="ss-section-sub">为不同任务角色指定专属模型（留空则沿用上方默认 Worker 模型，保存后立即热生效）</div>
+                    ${ROLE_ROUTE_DEFS.map((roleDef) => {
+                      const current = configDraft.roleRoutes[roleDef.key];
+                      const currentModel = current?.model ?? '';
+                      const currentProvider = current?.provider ?? '';
+                      return `
+                        <div class="ss-role-row">
+                          <div class="ss-row-between">
+                            <span class="ss-label" style="color:var(--ss-text)">${escapeHtml(roleDef.label)}</span>
+                            ${
+                              availableModels.length > 0
+                                ? `<select class="ss-select ss-select-sm" data-action="pick-role-model" data-role="${escapeHtml(roleDef.key)}">
+                                    <option value="">-- 快捷选择本机模型 --</option>
+                                    ${availableModels
+                                      .map(
+                                        (m) =>
+                                          `<option value="${escapeHtml(m.provider)}::${escapeHtml(m.model)}" ${
+                                            m.model === currentModel ? 'selected' : ''
+                                          }>${escapeHtml(m.label)}</option>`
+                                      )
+                                      .join('')}
+                                  </select>`
+                                : ''
+                            }
+                          </div>
+                          <div class="ss-form-grid">
+                            <input class="ss-input" name="roleModel_${escapeHtml(roleDef.key)}" list="ss-available-models" value="${escapeHtml(currentModel)}" placeholder="${escapeHtml(roleDef.placeholder)}" />
+                            <input class="ss-input" name="roleProvider_${escapeHtml(roleDef.key)}" list="ss-available-providers" value="${escapeHtml(currentProvider)}" placeholder="提供商（可选，留空自动匹配）" />
+                          </div>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+
                   <label class="ss-switch-row">
                     <span class="ss-label" style="color:var(--ss-text)">开启跨文件契约校验（拦截函数签名破坏）</span>
                     <input type="checkbox" name="enableStrictContractCheck" ${configDraft.enableStrictContractCheck ? 'checked' : ''} />
@@ -1090,6 +1399,342 @@ export function mountSafeSwarmDashboard(
             </div>
           </form>
         </div>
+      </div>
+    `;
+  };
+
+  const buildLocalInspectorData = (taskId: string): TaskInspectorData | null => {
+    const snap = state;
+    if (!snap) return null;
+    const task = snap.tasks.find((t) => t.taskId === taskId);
+    if (!task) return null;
+    const txs = snap.transactions.filter((tx) => tx.taskId === taskId);
+    const artifacts = snap.artifacts.filter((a) => a.taskId === taskId);
+    const conflicts: ConflictReport[] = [];
+    for (const tx of txs) {
+      if (tx.conflictReport) conflicts.push(tx.conflictReport);
+    }
+    const causalDownstream = snap.causalEdges.filter((e) => e.fromTaskId === taskId);
+    const causalUpstream = snap.causalEdges.filter((e) => e.toTaskId === taskId);
+    return {
+      task,
+      transactions: txs,
+      artifacts,
+      conflicts,
+      causalDownstream,
+      causalUpstream,
+    };
+  };
+
+  const resolveTaskModelLabel = (task: TaskNode, txs: WorkerTransaction[]): string => {
+    const latestTx = txs.reduce<WorkerTransaction | undefined>(
+      (acc, cur) => (!acc || cur.startedAt >= acc.startedAt ? cur : acc),
+      undefined
+    );
+    const roleKey = (task.role || '').toLowerCase();
+    const route = configDraft.roleRoutes[roleKey];
+    const model =
+      task.modelUsed ||
+      latestTx?.modelUsed ||
+      route?.model ||
+      state?.run?.workerModel ||
+      configDraft.workerModel;
+    const provider = task.providerUsed || latestTx?.providerUsed || route?.provider || '';
+    return provider ? `${provider} / ${model}` : model;
+  };
+
+  const renderTaskDrawer = (): string => {
+    if (!inspectedTaskId) return '';
+    const data = inspectorData ?? buildLocalInspectorData(inspectedTaskId);
+    if (!data) {
+      return `
+        <div class="ss-drawer-mask" data-action="close-drawer-mask">
+          <aside class="ss-drawer" role="dialog" aria-label="任务详情">
+            <div class="ss-drawer-head">
+              <div>
+                <div class="ss-drawer-title">任务详情 · ${escapeHtml(inspectedTaskId)}</div>
+              </div>
+              <button class="ss-btn ss-btn-ghost" data-action="close-drawer">✕</button>
+            </div>
+            <div class="ss-drawer-body">
+              <div class="ss-empty">${
+                inspectorLoading
+                  ? '正在加载任务详情...'
+                  : escapeHtml(inspectorError || '未找到该任务记录')
+              }</div>
+            </div>
+          </aside>
+        </div>
+      `;
+    }
+
+    const { task, transactions, artifacts, conflicts, causalUpstream, causalDownstream } = data;
+    const sortedTxs = transactions.slice().sort((a, b) => b.startedAt - a.startedAt);
+    const latestTx = sortedTxs[0];
+    const badge = mapLaneBadge(task, latestTx);
+    const roleLabel = ROLE_LABELS[(task.role || '').toLowerCase()] || task.role || 'worker';
+    const resolvedModel = resolveTaskModelLabel(task, sortedTxs);
+
+    const readMap = new Map<string, { path: string; snapshotVersion: number }>();
+    const writeList: Array<{ path: string; operation: string; purpose: string }> = [];
+    for (const tx of sortedTxs) {
+      for (const r of tx.readSet ?? []) {
+        if (!readMap.has(r.path)) readMap.set(r.path, r);
+      }
+      for (const w of tx.writeSet ?? []) {
+        writeList.push(w);
+      }
+    }
+    const readList = Array.from(readMap.values());
+
+    return `
+      <div class="ss-drawer-mask" data-action="close-drawer-mask">
+        <aside class="ss-drawer" role="dialog" aria-label="任务详情">
+          <div class="ss-drawer-head">
+            <div style="min-width:0;flex:1;">
+              <div class="ss-drawer-title">${escapeHtml(task.title)}</div>
+              <div class="ss-drawer-badges">
+                <span class="ss-badge ${badge.key}">${escapeHtml(badge.label)}</span>
+                <span class="ss-badge queued">${escapeHtml(task.taskId)}</span>
+                <span class="ss-badge queued">${escapeHtml(roleLabel)}</span>
+                <span class="ss-badge running">${escapeHtml(resolvedModel)}</span>
+              </div>
+            </div>
+            <button class="ss-btn ss-btn-ghost" data-action="close-drawer" aria-label="关闭">✕</button>
+          </div>
+
+          <div class="ss-drawer-body">
+            ${inspectorLoading ? '<div class="ss-desc">正在同步最新详情...</div>' : ''}
+            ${inspectorError ? `<div class="ss-desc" style="color:var(--ss-warn)">${escapeHtml(inspectorError)}（已展示本地快照）</div>` : ''}
+
+            <div class="ss-drawer-sec">
+              <div class="ss-drawer-sec-title">
+                <span>任务描述与执行概览</span>
+                <span class="ss-lane-meta">第 ${task.attempt}/${task.maxAttempts} 次 · ${(task.tokensUsed || 0).toLocaleString()} tok</span>
+              </div>
+              <div class="ss-drawer-card">
+                <div class="ss-desc" style="color:var(--ss-text);white-space:pre-wrap;">${escapeHtml(task.description || '暂无详细描述')}</div>
+                ${
+                  task.deps && task.deps.length > 0
+                    ? `<div class="ss-symbols"><span class="ss-desc">前置依赖：</span>${task.deps
+                        .map((d) => `<span class="ss-sym">${escapeHtml(d)}</span>`)
+                        .join('')}</div>`
+                    : ''
+                }
+                ${
+                  task.expectedOutputs && task.expectedOutputs.length > 0
+                    ? `<div class="ss-symbols"><span class="ss-desc">声明产出：</span>${task.expectedOutputs
+                        .map((p) => `<span class="ss-sym">${escapeHtml(p)}</span>`)
+                        .join('')}</div>`
+                    : ''
+                }
+                ${
+                  task.resultSummary
+                    ? `<div class="ss-desc"><b style="color:var(--ss-ok)">完成摘要：</b>${escapeHtml(task.resultSummary)}</div>`
+                    : ''
+                }
+                ${
+                  task.errorMessage
+                    ? `<div class="ss-desc" style="color:var(--ss-err)"><b>错误信息：</b>${escapeHtml(task.errorMessage)}</div>`
+                    : ''
+                }
+              </div>
+            </div>
+
+            <div class="ss-drawer-sec">
+              <div class="ss-drawer-sec-title">
+                <span>尝试历史（Attempt History）</span>
+                <span>${sortedTxs.length} 条事务</span>
+              </div>
+              ${
+                sortedTxs.length === 0
+                  ? '<div class="ss-drawer-card"><div class="ss-desc">尚无事务执行记录</div></div>'
+                  : sortedTxs
+                      .map((tx) => {
+                        const txBadge = mapLaneBadge(task, tx);
+                        const verStr =
+                          tx.commitVersion !== undefined
+                            ? `v${tx.snapshotVersion}→v${tx.commitVersion}`
+                            : `v${tx.snapshotVersion}`;
+                        const txModel = tx.modelUsed
+                          ? tx.providerUsed
+                            ? `${tx.providerUsed}/${tx.modelUsed}`
+                            : tx.modelUsed
+                          : '';
+                        return `
+                          <div class="ss-drawer-card">
+                            <div class="ss-row-between">
+                              <span class="ss-path">${escapeHtml(tx.txId)} · ${escapeHtml(tx.workerId)}</span>
+                              <span class="ss-badge ${txBadge.key}">${escapeHtml(tx.status)}</span>
+                            </div>
+                            <div class="ss-lane-meta">
+                              <span>${escapeHtml(verStr)}${txModel ? ` · ${escapeHtml(txModel)}` : ''}</span>
+                              <span>${(tx.tokensUsed || 0).toLocaleString()} tok</span>
+                            </div>
+                            <div class="ss-lane-meta">
+                              <span>开始 ${formatTime(tx.startedAt)}${tx.endedAt ? ` · 结束 ${formatTime(tx.endedAt)}` : ''}</span>
+                              <span>读${tx.readSet?.length ?? 0}/写${tx.writeSet?.length ?? 0}</span>
+                            </div>
+                          </div>
+                        `;
+                      })
+                      .join('')
+              }
+            </div>
+
+            <div class="ss-drawer-sec">
+              <div class="ss-drawer-sec-title">
+                <span>ReadSet & WriteSet 文件清单</span>
+                <span>读 ${readList.length} / 写 ${writeList.length}</span>
+              </div>
+              <div class="ss-drawer-card">
+                <div class="ss-label">ReadSet（读取快照）</div>
+                ${
+                  readList.length === 0
+                    ? '<div class="ss-desc">无读取记录</div>'
+                    : readList
+                        .map(
+                          (r) => `
+                            <div class="ss-row-between">
+                              <span class="ss-path">${escapeHtml(r.path)}</span>
+                              <span class="ss-lane-meta">snap v${r.snapshotVersion}</span>
+                            </div>
+                          `
+                        )
+                        .join('')
+                }
+                <div class="ss-label" style="margin-top:6px;">WriteSet（写入变更）</div>
+                ${
+                  writeList.length === 0
+                    ? '<div class="ss-desc">无写入记录</div>'
+                    : writeList
+                        .map(
+                          (w) => `
+                            <div style="display:flex;flex-direction:column;gap:2px;">
+                              <div class="ss-row-between">
+                                <span class="ss-path">${escapeHtml(w.path)}</span>
+                                <span class="ss-op-tag ${escapeHtml(w.operation)}">${escapeHtml(w.operation)}</span>
+                              </div>
+                              ${w.purpose ? `<div class="ss-desc">${escapeHtml(w.purpose)}</div>` : ''}
+                            </div>
+                          `
+                        )
+                        .join('')
+                }
+              </div>
+            </div>
+
+            <div class="ss-drawer-sec">
+              <div class="ss-drawer-sec-title">
+                <span>名下受保护产物（${artifacts.length}）</span>
+              </div>
+              ${
+                artifacts.length === 0
+                  ? '<div class="ss-drawer-card"><div class="ss-desc">暂无名下留痕产物</div></div>'
+                  : artifacts
+                      .map((art) => {
+                        const isProt = art.status === 'protected';
+                        const statusLabel = isProt
+                          ? '受保护'
+                          : art.status === 'ready'
+                          ? '已就绪'
+                          : art.status === 'obsolete'
+                          ? '已失效'
+                          : '进行中';
+                        const exportsList = art.contract?.exports ?? [];
+                        const configKeys = art.contract?.configKeys ?? [];
+                        return `
+                          <div class="ss-item ${isProt ? 'protected' : ''}">
+                            <div class="ss-row-between">
+                              <span class="ss-path">${escapeHtml(art.path)}</span>
+                              <span class="ss-badge ${isProt || art.status === 'ready' ? 'committed' : 'queued'}">${statusLabel}</span>
+                            </div>
+                            <div class="ss-lane-meta">
+                              <span>${escapeHtml(art.ownerWorkerId)} · v${art.version}</span>
+                              <span>#${escapeHtml((art.contentHash || '').slice(0, 7))}</span>
+                            </div>
+                            <div class="ss-desc">${escapeHtml(art.summary)}</div>
+                            ${
+                              exportsList.length > 0 || configKeys.length > 0
+                                ? `<div class="ss-symbols">
+                                    ${exportsList.slice(0, 4).map((s) => `<span class="ss-sym">${escapeHtml(s.name)}</span>`).join('')}
+                                    ${configKeys.slice(0, 4).map((k) => `<span class="ss-sym">${escapeHtml(k.key)}</span>`).join('')}
+                                  </div>`
+                                : ''
+                            }
+                          </div>
+                        `;
+                      })
+                      .join('')
+              }
+            </div>
+
+            <div class="ss-drawer-sec">
+              <div class="ss-drawer-sec-title">
+                <span>冲突与因果回滚详情</span>
+                <span>${conflicts.length} 冲突 · ${causalUpstream.length + causalDownstream.length} 因果边</span>
+              </div>
+              ${
+                conflicts.length === 0 && causalUpstream.length === 0 && causalDownstream.length === 0
+                  ? '<div class="ss-drawer-card"><div class="ss-desc">无冲突或因果回滚记录</div></div>'
+                  : [
+                      ...conflicts.map((rep) => `
+                        <div class="ss-item conflict">
+                          <div class="ss-row-between">
+                            <span class="ss-badge conflict-rerun">OCC 冲突 · v${rep.snapshotVersion}→v${rep.currentVersion}</span>
+                            <span class="ss-lane-meta">${formatTime(rep.timestamp)}</span>
+                          </div>
+                          ${(rep.conflicts ?? [])
+                            .map(
+                              (c) => `
+                                <div class="ss-desc" style="color:var(--ss-text)">
+                                  <b>[${escapeHtml(CONFLICT_KIND_LABELS[c.kind] || c.kind)}]</b>
+                                  <span class="ss-path">${escapeHtml(c.path)}</span>：${escapeHtml(c.message)}
+                                </div>
+                              `
+                            )
+                            .join('')}
+                          ${rep.rerunAdvice ? `<div class="ss-desc">重跑建议：${escapeHtml(rep.rerunAdvice)}</div>` : ''}
+                          ${
+                            rep.contaminatedWorkerIds && rep.contaminatedWorkerIds.length > 0
+                              ? `<span class="ss-rewind-tag">受污染最小重跑集：${escapeHtml(rep.contaminatedWorkerIds.join(', '))}</span>`
+                              : ''
+                          }
+                        </div>
+                      `),
+                      ...causalUpstream.map((edge) => `
+                        <div class="ss-item causal">
+                          <div class="ss-row-between">
+                            <span class="ss-badge warn">上游因果触发</span>
+                            <span class="ss-lane-meta">${formatTime(edge.detectedAt)}</span>
+                          </div>
+                          <div><b>${escapeHtml(edge.fromWorkerId)}</b> (${escapeHtml(edge.fromTaskId)}) → 本任务 · <span class="ss-path">${escapeHtml(edge.path)}</span></div>
+                          <div class="ss-desc">${escapeHtml(edge.reason)}</div>
+                        </div>
+                      `),
+                      ...causalDownstream.map((edge) => `
+                        <div class="ss-item causal">
+                          <div class="ss-row-between">
+                            <span class="ss-badge escalated">下游受污染任务</span>
+                            <span class="ss-lane-meta">${formatTime(edge.detectedAt)}</span>
+                          </div>
+                          <div>本任务 → <b>${escapeHtml(edge.toWorkerId)}</b> (${escapeHtml(edge.toTaskId)}) · <span class="ss-path">${escapeHtml(edge.path)}</span></div>
+                          <div class="ss-desc">${escapeHtml(edge.reason)}</div>
+                        </div>
+                      `),
+                    ].join('')
+              }
+            </div>
+          </div>
+
+          <div class="ss-drawer-foot">
+            <span class="ss-desc">乐观锁 expectedAttempt=${task.attempt}</span>
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="ss-btn" data-action="close-drawer">关闭</button>
+              <button type="button" class="ss-btn ss-btn-danger" data-rerun="${escapeHtml(task.taskId)}">↻ 重跑此任务</button>
+            </div>
+          </div>
+        </aside>
       </div>
     `;
   };
@@ -1128,13 +1773,21 @@ export function mountSafeSwarmDashboard(
             e.type === 'DISK_ROLLBACK' ||
             e.type === 'ORPHAN_RECOVERED' ||
             e.type === 'WATCHDOG_TIMEOUT' ||
-            e.type === 'CIRCUIT_BREAKER_OPEN'
+            e.type === 'CIRCUIT_BREAKER_OPEN' ||
+            (e.type === 'RUN_STATUS_CHANGED' && e.payload?.status === 'aborted')
         )
         .slice(-24)
         .reverse();
 
       const sseLabel =
         sseStatus === 'live' ? '实时连接' : sseStatus === 'connecting' ? '连接中' : '离线';
+      const activeRun = snap?.run;
+      const canAbortRun = Boolean(
+        activeRun && (activeRun.status === 'running' || activeRun.status === 'planning')
+      );
+      if (!canAbortRun && abortConfirming) {
+        abortConfirming = false;
+      }
 
       root.innerHTML = `
         <header class="ss-header">
@@ -1148,6 +1801,17 @@ export function mountSafeSwarmDashboard(
             ${toastMessage ? `<span class="ss-toast">${escapeHtml(toastMessage)}</span>` : ''}
           </div>
           <div class="ss-actions">
+            ${
+              canAbortRun
+                ? abortConfirming
+                  ? `<span class="ss-abort-confirm">
+                      <span class="ss-abort-hint">确认中止并安全排空 Worker？</span>
+                      <button class="ss-btn ss-btn-danger-solid" data-action="confirm-abort-run" ${aborting ? 'disabled' : ''}>${aborting ? '中止中...' : '确认中止'}</button>
+                      <button class="ss-btn ss-btn-ghost" data-action="cancel-abort-run" ${aborting ? 'disabled' : ''}>取消</button>
+                    </span>`
+                  : `<button class="ss-btn ss-btn-danger" data-action="ask-abort-run" ${aborting ? 'disabled' : ''}>⏹ 中止运行</button>`
+                : ''
+            }
             <button class="ss-btn ss-btn-primary" data-action="simulate" ${simulating ? 'disabled' : ''}>
               ${simulating ? '运行中...' : '▶ 16并发模拟'}
             </button>
@@ -1214,8 +1878,9 @@ export function mountSafeSwarmDashboard(
                         const writeCount = tx?.writeSet?.length ?? 0;
                         const tokens = tx?.tokensUsed ?? task.tokensUsed ?? 0;
                         const showRerun = badge.key === 'conflict-rerun' || badge.key === 'escalated';
+                        const modelTag = task.modelUsed || tx?.modelUsed || '';
                         return `
-                          <article class="ss-lane" data-status="${badge.key}">
+                          <article class="ss-lane ss-lane-clickable" data-status="${badge.key}" data-inspect="${escapeHtml(task.taskId)}" title="点击查看任务详情">
                             <div class="ss-row-between">
                               <span class="ss-lane-title">${escapeHtml(task.title)}</span>
                               <span class="ss-badge ${badge.key}">${badge.label}</span>
@@ -1225,7 +1890,7 @@ export function mountSafeSwarmDashboard(
                               <span>读${readCount}/写${writeCount}</span>
                             </div>
                             <div class="ss-lane-meta">
-                              <span>第 ${task.attempt}/${task.maxAttempts} 次</span>
+                              <span>第 ${task.attempt}/${task.maxAttempts} 次${modelTag ? ` · ${escapeHtml(modelTag)}` : ''}</span>
                               <span>${tokens.toLocaleString()} tok</span>
                             </div>
                             ${
@@ -1389,6 +2054,7 @@ export function mountSafeSwarmDashboard(
         </main>
 
         ${renderSettingsModal()}
+        ${renderTaskDrawer()}
       `;
     } catch (err) {
       console.error('[dsh-safe-swarm] Render error caught safely:', err);
@@ -1459,12 +2125,33 @@ export function mountSafeSwarmDashboard(
     settingsMsg = '';
     const fd = new FormData(form);
     const staggerRaw = Number(fd.get('spawnStaggerMs') ?? 300);
+    const nextRoleRoutes: Record<string, RoleRouteConfig> = { ...configDraft.roleRoutes };
+    for (const roleDef of ROLE_ROUTE_DEFS) {
+      const m = String(fd.get(`roleModel_${roleDef.key}`) ?? '').trim();
+      const p = String(fd.get(`roleProvider_${roleDef.key}`) ?? '').trim();
+      if (m) {
+        const prev = nextRoleRoutes[roleDef.key];
+        const nextEntry: RoleRouteConfig = {
+          ...(prev ?? {}),
+          model: m,
+        };
+        if (p) {
+          nextEntry.provider = p;
+        } else {
+          delete nextEntry.provider;
+        }
+        nextRoleRoutes[roleDef.key] = nextEntry;
+      } else {
+        delete nextRoleRoutes[roleDef.key];
+      }
+    }
     const payload: EditableConfig = {
       workerModel: String(fd.get('workerModel') ?? '').trim() || 'deepseek-chat',
       workerProvider: String(fd.get('workerProvider') ?? '').trim(),
       supervisorModel: String(fd.get('supervisorModel') ?? '').trim() || 'deepseek-reasoner',
       fallbackModel: String(fd.get('fallbackModel') ?? '').trim(),
       fallbackProvider: String(fd.get('fallbackProvider') ?? '').trim(),
+      roleRoutes: nextRoleRoutes,
       maxConcurrency: Math.max(1, Math.min(20, Number(fd.get('maxConcurrency') ?? 6) || 6)),
       maxAttemptsPerTask: Math.max(1, Math.min(10, Number(fd.get('maxAttemptsPerTask') ?? 3) || 3)),
       maxWorkerTurns: configDraft.maxWorkerTurns,
@@ -1492,6 +2179,72 @@ export function mountSafeSwarmDashboard(
       settingsMsg = `保存失败：${err instanceof Error ? err.message : String(err)}`;
     } finally {
       settingsSaving = false;
+      render();
+    }
+  };
+
+  const openTaskInspector = async (taskId: string) => {
+    inspectedTaskId = taskId;
+    inspectorLoading = true;
+    inspectorError = '';
+    inspectorData = buildLocalInspectorData(taskId);
+    render();
+    try {
+      const runQuery = state?.run?.runId ? `?runId=${encodeURIComponent(state.run.runId)}` : '';
+      const res = await fetch(`${apiBase}/tasks/${encodeURIComponent(taskId)}${runQuery}`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as Record<string, unknown>;
+      if (disposed || inspectedTaskId !== taskId) return;
+      if (json && json.task && typeof json.task === 'object') {
+        inspectorData = {
+          task: json.task as TaskNode,
+          transactions: Array.isArray(json.transactions) ? (json.transactions as WorkerTransaction[]) : [],
+          artifacts: Array.isArray(json.artifacts) ? (json.artifacts as ArtifactRecord[]) : [],
+          conflicts: Array.isArray(json.conflicts) ? (json.conflicts as ConflictReport[]) : [],
+          causalDownstream: Array.isArray(json.causalDownstream) ? (json.causalDownstream as CausalEdge[]) : [],
+          causalUpstream: Array.isArray(json.causalUpstream) ? (json.causalUpstream as CausalEdge[]) : [],
+        };
+      }
+    } catch (err) {
+      if (disposed || inspectedTaskId !== taskId) return;
+      inspectorError = `获取详情接口失败：${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      if (!disposed && inspectedTaskId === taskId) {
+        inspectorLoading = false;
+        render();
+      }
+    }
+  };
+
+  const triggerAbortRun = async () => {
+    const runId = state?.run?.runId;
+    if (!runId || aborting) return;
+    aborting = true;
+    toastMessage = '正在安全中止并排空活跃 Worker...';
+    render();
+    try {
+      const res = await fetch(`${apiBase}/runs/${encodeURIComponent(runId)}/abort`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ reason: '用户在面板手动中止运行' }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as Record<string, unknown>;
+      const drained = typeof json.drainedWorkers === 'number' ? json.drainedWorkers : 0;
+      const snap = normalizeSnapshot(json.snapshot);
+      if (snap && !disposed) {
+        state = snap;
+      }
+      toastMessage = `已安全中止运行（回收 ${drained} 个 Worker）`;
+      abortConfirming = false;
+      await fetchState();
+    } catch (err) {
+      toastMessage = `中止失败：${err instanceof Error ? err.message : String(err)}`;
+      abortConfirming = false;
+    } finally {
+      aborting = false;
       render();
     }
   };
@@ -1532,11 +2285,17 @@ export function mountSafeSwarmDashboard(
         toastMessage = '任务已被新轮次接管，已刷新最新状态';
         render();
         await fetchState();
+        if (inspectedTaskId === taskId) {
+          void openTaskInspector(taskId);
+        }
         return;
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       toastMessage = `已重跑 ${taskId}`;
       await fetchState();
+      if (inspectedTaskId === taskId) {
+        void openTaskInspector(taskId);
+      }
     } catch (err) {
       toastMessage = `重跑失败：${err instanceof Error ? err.message : String(err)}`;
       render();
@@ -1551,7 +2310,18 @@ export function mountSafeSwarmDashboard(
         render();
         return;
       }
-      const target = rawTarget?.closest<HTMLElement>('[data-action],[data-filter],[data-rerun]');
+      if (rawTarget?.dataset?.action === 'close-drawer-mask') {
+        inspectedTaskId = null;
+        inspectorData = null;
+        render();
+        return;
+      }
+      const rerunTarget = rawTarget?.closest<HTMLElement>('[data-rerun]');
+      if (rerunTarget?.dataset?.rerun) {
+        void triggerRerun(rerunTarget.dataset.rerun);
+        return;
+      }
+      const target = rawTarget?.closest<HTMLElement>('[data-action],[data-filter],[data-inspect]');
       if (!target) return;
       const action = target.dataset.action;
       if (action === 'simulate') {
@@ -1571,15 +2341,35 @@ export function mountSafeSwarmDashboard(
         render();
         return;
       }
+      if (action === 'close-drawer') {
+        inspectedTaskId = null;
+        inspectorData = null;
+        render();
+        return;
+      }
+      if (action === 'ask-abort-run') {
+        abortConfirming = true;
+        render();
+        return;
+      }
+      if (action === 'cancel-abort-run') {
+        abortConfirming = false;
+        render();
+        return;
+      }
+      if (action === 'confirm-abort-run') {
+        void triggerAbortRun();
+        return;
+      }
       const filter = target.dataset.filter as LaneFilter | undefined;
       if (filter) {
         activeFilter = filter;
         render();
         return;
       }
-      const rerunId = target.dataset.rerun;
-      if (rerunId) {
-        void triggerRerun(rerunId);
+      const inspectId = target.dataset.inspect;
+      if (inspectId) {
+        void openTaskInspector(inspectId);
       }
     } catch (err) {
       console.error('[dsh-safe-swarm] Click handler error:', err);
@@ -1589,19 +2379,42 @@ export function mountSafeSwarmDashboard(
   const onChange = (ev: Event) => {
     try {
       const target = ev.target as HTMLSelectElement | null;
-      if (!target || target.dataset.action !== 'pick-worker-model' || !target.value) return;
+      if (!target || !target.value) return;
       const sep = target.value.indexOf('::');
       const provider = sep >= 0 ? target.value.slice(0, sep) : '';
       const model = sep >= 0 ? target.value.slice(sep + 2) : target.value;
       const form = root.querySelector<HTMLFormElement>('form[data-form="settings"]');
-      if (form) {
+      if (!form) return;
+
+      if (target.dataset.action === 'pick-worker-model') {
         const modelInput = form.querySelector<HTMLInputElement>('input[name="workerModel"]');
         const provInput = form.querySelector<HTMLInputElement>('input[name="workerProvider"]');
         if (modelInput) modelInput.value = model;
         if (provInput && provider) provInput.value = provider;
+        return;
+      }
+
+      if (target.dataset.action === 'pick-role-model' && target.dataset.role) {
+        const roleKey = target.dataset.role;
+        const modelInput = form.querySelector<HTMLInputElement>(`input[name="roleModel_${roleKey}"]`);
+        const provInput = form.querySelector<HTMLInputElement>(`input[name="roleProvider_${roleKey}"]`);
+        if (modelInput) modelInput.value = model;
+        if (provInput) provInput.value = provider;
       }
     } catch (err) {
       console.error('[dsh-safe-swarm] Change handler error:', err);
+    }
+  };
+
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (ev.key !== 'Escape') return;
+    if (settingsOpen) {
+      settingsOpen = false;
+      render();
+    } else if (inspectedTaskId) {
+      inspectedTaskId = null;
+      inspectorData = null;
+      render();
     }
   };
 
@@ -1619,6 +2432,9 @@ export function mountSafeSwarmDashboard(
   root.addEventListener('click', onClick);
   root.addEventListener('change', onChange);
   root.addEventListener('submit', onSubmit);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('keydown', onKeyDown);
+  }
 
   const connectSse = () => {
     releaseSse = acquireSsePool(apiBase, {
@@ -1660,6 +2476,9 @@ export function mountSafeSwarmDashboard(
       root.removeEventListener('click', onClick);
       root.removeEventListener('change', onChange);
       root.removeEventListener('submit', onSubmit);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('keydown', onKeyDown);
+      }
       releaseSse?.();
       releaseSse = null;
       container.innerHTML = '';

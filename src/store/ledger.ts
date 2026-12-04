@@ -619,7 +619,11 @@ export class SwarmLedger {
     return Array.from(this.runs.values());
   }
 
-  updateRunStatus(runId: string, status: RunStatus): RunRecord {
+  updateRunStatus(
+    runId: string,
+    status: RunStatus,
+    meta?: Record<string, unknown>,
+  ): RunRecord {
     const run = this.runs.get(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
 
@@ -634,7 +638,7 @@ export class SwarmLedger {
       runId,
       type: 'RUN_STATUS_CHANGED',
       actorId: 'orchestrator',
-      payload: { status },
+      payload: { ...(meta ?? {}), status },
     });
     this.persist(true);
     return run;
@@ -823,6 +827,8 @@ export class SwarmLedger {
       Pick<
         TaskNode,
         | 'assignedWorkerId'
+        | 'modelUsed'
+        | 'providerUsed'
         | 'attempt'
         | 'attemptId'
         | 'turnsUsed'

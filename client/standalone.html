@@ -128,6 +128,20 @@
     }
     .btn-primary:hover:not(:disabled) { background: var(--brand); filter: brightness(1.06); border-color: transparent; }
     .btn-ghost { padding: 4px 10px; font-size: 12px; color: var(--muted); }
+    .btn-danger { border-color: var(--err); color: var(--err); background: transparent; }
+    .btn-danger:hover:not(:disabled) { background: var(--err-bg); border-color: var(--err); }
+    .btn-danger-solid { background: var(--err); border-color: transparent; color: #ffffff; font-weight: 600; }
+    .btn-danger-solid:hover:not(:disabled) { background: var(--err); filter: brightness(1.06); border-color: transparent; }
+    .abort-confirm {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 8px;
+      border-radius: 8px;
+      border: 1px solid var(--err);
+      background: var(--err-bg);
+    }
+    .abort-hint { font-size: 12px; font-weight: 600; color: var(--err); }
 
     .kpis {
       display: grid;
@@ -211,7 +225,10 @@
       display: flex;
       flex-direction: column;
       gap: 6px;
+      cursor: pointer;
+      transition: border-color 120ms ease, background 120ms ease;
     }
+    .lane:hover { border-color: var(--border-strong); background: var(--hover); }
     .lane[data-status="committed"] { border-left: 3px solid var(--ok); }
     .lane[data-status="running"] { border-left: 3px solid var(--info); }
     .lane[data-status="conflict-rerun"] { border-left: 3px solid var(--err); }
@@ -365,6 +382,107 @@
       padding-top: 12px;
       border-top: 1px solid var(--border);
     }
+
+    /* 按角色分层模型路由 */
+    .section-box {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 12px;
+      background: var(--card);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .section-title { font-size: 12.5px; font-weight: 700; color: var(--text); }
+    .section-sub { font-size: 11px; color: var(--dim); margin-top: -6px; }
+    .role-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--border);
+    }
+    .role-row:first-of-type { padding-top: 0; border-top: none; }
+    .select-sm { width: auto; max-width: 240px; padding: 3px 8px; font-size: 11.5px; }
+
+    /* 任务详情抽屉 */
+    .drawer-mask {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.38);
+      display: flex;
+      justify-content: flex-end;
+      z-index: 9998;
+    }
+    .drawer {
+      width: 100%;
+      max-width: 510px;
+      height: 100%;
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      box-shadow: -12px 0 36px rgba(0, 0, 0, 0.18);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .drawer-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+    .drawer-title { font-size: 15px; font-weight: 700; line-height: 1.35; }
+    .drawer-badges { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .drawer-sec { display: flex; flex-direction: column; gap: 7px; }
+    .drawer-sec-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .drawer-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+    }
+    .drawer-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 18px;
+      border-top: 1px solid var(--border);
+    }
+    .op-tag {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--hover);
+      color: var(--muted);
+      text-transform: uppercase;
+    }
+    .op-tag.create { background: var(--ok-bg); color: var(--ok); }
+    .op-tag.modify { background: var(--info-bg); color: var(--info); }
+    .op-tag.delete { background: var(--err-bg); color: var(--err); }
   </style>
 </head>
 <body>
@@ -383,6 +501,27 @@
         queued: '排队中',
         escalated: '已上报',
       };
+      const ROLE_ROUTE_DEFS = [
+        { key: 'builder', label: '编码 builder', placeholder: '如 deepseek-coder / qwen3-coder-flash' },
+        { key: 'researcher', label: '调研 researcher', placeholder: '如 qwen-flash / deepseek-chat' },
+        { key: 'reviewer', label: '验收 reviewer', placeholder: '如 deepseek-reasoner' },
+      ];
+      const ROLE_LABELS = {
+        builder: '编码 builder',
+        coder: '编码 coder',
+        researcher: '调研 researcher',
+        reviewer: '验收 reviewer',
+        cleaner: '清理 cleaner',
+        worker: '通用 worker',
+      };
+      const CONFLICT_KIND_LABELS = {
+        read_write_conflict: '读写冲突',
+        write_write_conflict: '写写冲突',
+        protected_artifact_violation: '受保护产物违例',
+        signature_contract_break: '跨文件签名破坏',
+        config_key_deletion: '配置键丢失',
+        missing_output: '缺少声明产物',
+      };
       const EVENT_LABELS = {
         TX_CONFLICT_ABORT: '冲突拦截',
         CAUSAL_ROLLBACK: '因果回滚',
@@ -392,6 +531,7 @@
         ORPHAN_RECOVERED: '孤儿恢复',
         WATCHDOG_TIMEOUT: '看门狗超时',
         CIRCUIT_BREAKER_OPEN: '通道熔断',
+        RUN_STATUS_CHANGED: '运行状态变更',
         TX_COMMITTED: '事务提交',
         RUN_CREATED: '任务启动',
       };
@@ -401,10 +541,18 @@
       let activeFilter = 'all';
       let simulating = false;
       let statusBanner = '';
+      let abortConfirming = false;
+      let aborting = false;
+      let simAbortRequested = false;
       let eventSource = null;
       let refreshTimer = null;
       let refreshInFlight = false;
       let pendingRefresh = false;
+
+      let inspectedTaskId = null;
+      let inspectorLoading = false;
+      let inspectorError = '';
+      let inspectorData = null;
 
       let settingsOpen = false;
       let settingsLoading = false;
@@ -417,6 +565,7 @@
         workerProvider: '',
         fallbackModel: '',
         fallbackProvider: '',
+        roleRoutes: {},
         maxConcurrency: 6,
         maxAttemptsPerTask: 3,
         maxWorkerTurns: 12,
@@ -561,6 +710,32 @@
                       <input class="input" type="number" name="spawnStaggerMs" min="0" max="10000" step="50" value="${esc(configDraft.spawnStaggerMs)}" />
                     </div>
                   </div>
+                  <div class="section-box">
+                    <div class="section-title">按角色分层模型路由</div>
+                    <div class="section-sub">为不同任务角色指定专属模型（留空则沿用上方默认 Worker 模型，保存后立即热生效）</div>
+                    ${ROLE_ROUTE_DEFS.map(roleDef => {
+                      const cur = (configDraft.roleRoutes && configDraft.roleRoutes[roleDef.key]) || {};
+                      const curModel = cur.model || '';
+                      const curProvider = cur.provider || '';
+                      return `
+                        <div class="role-row">
+                          <div class="row-between">
+                            <span class="label" style="color:var(--text);">${esc(roleDef.label)}</span>
+                            ${availableModels.length ? `
+                              <select class="select select-sm" data-action="pick-role-model" data-role="${esc(roleDef.key)}">
+                                <option value="">-- 快捷选择本机模型 --</option>
+                                ${availableModels.map(m => `<option value="${esc(m.provider)}::${esc(m.model)}" ${m.model === curModel ? 'selected' : ''}>${esc(m.label)}</option>`).join('')}
+                              </select>
+                            ` : ''}
+                          </div>
+                          <div class="form-grid">
+                            <input class="input" name="roleModel_${esc(roleDef.key)}" list="local-models" value="${esc(curModel)}" placeholder="${esc(roleDef.placeholder)}" />
+                            <input class="input" name="roleProvider_${esc(roleDef.key)}" value="${esc(curProvider)}" placeholder="提供商（可选，留空自动匹配）" />
+                          </div>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
                   <label class="switch-row">
                     <span class="label" style="color:var(--text);">开启跨文件契约校验</span>
                     <input type="checkbox" name="enableStrictContractCheck" ${configDraft.enableStrictContractCheck ? 'checked' : ''} />
@@ -579,6 +754,211 @@
                 </div>
               </form>
             </div>
+          </div>
+        `;
+      }
+
+      function buildLocalInspectorData(taskId) {
+        if (!state) return null;
+        const task = (state.tasks || []).find(t => t.taskId === taskId);
+        if (!task) return null;
+        const txs = (state.transactions || []).filter(tx => tx.taskId === taskId);
+        const artifacts = (state.artifacts || []).filter(a => a.taskId === taskId);
+        const conflicts = txs.map(tx => tx.conflictReport).filter(Boolean);
+        const causalDownstream = (state.causalEdges || []).filter(e => e.fromTaskId === taskId);
+        const causalUpstream = (state.causalEdges || []).filter(e => e.toTaskId === taskId);
+        return { task, transactions: txs, artifacts, conflicts, causalDownstream, causalUpstream };
+      }
+
+      function resolveTaskModel(task, txs) {
+        const latestTx = txs.reduce((a, b) => (!a || b.startedAt >= a.startedAt ? b : a), null);
+        const route = (configDraft.roleRoutes || {})[(task.role || '').toLowerCase()];
+        const model = task.modelUsed || latestTx?.modelUsed || route?.model || state?.run?.workerModel || configDraft.workerModel;
+        const provider = task.providerUsed || latestTx?.providerUsed || route?.provider || '';
+        return provider ? `${provider} / ${model}` : model;
+      }
+
+      function renderTaskDrawer() {
+        if (!inspectedTaskId) return '';
+        const data = inspectorData || buildLocalInspectorData(inspectedTaskId);
+        if (!data) {
+          return `
+            <div class="drawer-mask" data-action="close-drawer-mask">
+              <aside class="drawer" role="dialog" aria-label="任务详情">
+                <div class="drawer-head">
+                  <div class="drawer-title">任务详情 · ${esc(inspectedTaskId)}</div>
+                  <button class="btn btn-ghost" data-action="close-drawer">✕</button>
+                </div>
+                <div class="drawer-body">
+                  <div class="empty">${inspectorLoading ? '正在加载任务详情...' : esc(inspectorError || '未找到该任务记录')}</div>
+                </div>
+              </aside>
+            </div>
+          `;
+        }
+        const { task, transactions, artifacts, conflicts, causalUpstream, causalDownstream } = data;
+        const sortedTxs = (transactions || []).slice().sort((a, b) => b.startedAt - a.startedAt);
+        const st = laneStatus(task, sortedTxs[0]);
+        const roleLabel = ROLE_LABELS[(task.role || '').toLowerCase()] || task.role || 'worker';
+        const resolvedModel = resolveTaskModel(task, sortedTxs);
+        const readMap = new Map();
+        const writeList = [];
+        for (const tx of sortedTxs) {
+          for (const r of (tx.readSet || [])) { if (!readMap.has(r.path)) readMap.set(r.path, r); }
+          for (const w of (tx.writeSet || [])) { writeList.push(w); }
+        }
+        const readList = Array.from(readMap.values());
+
+        return `
+          <div class="drawer-mask" data-action="close-drawer-mask">
+            <aside class="drawer" role="dialog" aria-label="任务详情">
+              <div class="drawer-head">
+                <div style="min-width:0;flex:1;">
+                  <div class="drawer-title">${esc(task.title)}</div>
+                  <div class="drawer-badges">
+                    <span class="badge ${st.key}">${esc(st.label)}</span>
+                    <span class="badge queued">${esc(task.taskId)}</span>
+                    <span class="badge queued">${esc(roleLabel)}</span>
+                    <span class="badge running">${esc(resolvedModel)}</span>
+                  </div>
+                </div>
+                <button class="btn btn-ghost" data-action="close-drawer">✕</button>
+              </div>
+              <div class="drawer-body">
+                ${inspectorLoading ? '<div class="desc">正在同步最新详情...</div>' : ''}
+                ${inspectorError ? `<div class="desc" style="color:var(--warn);">${esc(inspectorError)}（已展示本地快照）</div>` : ''}
+
+                <div class="drawer-sec">
+                  <div class="drawer-sec-title">
+                    <span>任务描述与执行概览</span>
+                    <span class="meta-row">第 ${task.attempt}/${task.maxAttempts} 次 · ${(task.tokensUsed || 0).toLocaleString()} tok</span>
+                  </div>
+                  <div class="drawer-card">
+                    <div class="desc" style="color:var(--text);white-space:pre-wrap;">${esc(task.description || '暂无详细描述')}</div>
+                    ${task.deps && task.deps.length ? `<div class="symbols"><span class="desc">前置依赖：</span>${task.deps.map(d => `<span class="sym">${esc(d)}</span>`).join('')}</div>` : ''}
+                    ${task.resultSummary ? `<div class="desc"><b style="color:var(--ok);">完成摘要：</b>${esc(task.resultSummary)}</div>` : ''}
+                    ${task.errorMessage ? `<div class="desc" style="color:var(--err);"><b>错误信息：</b>${esc(task.errorMessage)}</div>` : ''}
+                  </div>
+                </div>
+
+                <div class="drawer-sec">
+                  <div class="drawer-sec-title">
+                    <span>尝试历史（Attempt History）</span>
+                    <span>${sortedTxs.length} 条事务</span>
+                  </div>
+                  ${sortedTxs.length === 0 ? '<div class="drawer-card"><div class="desc">尚无事务执行记录</div></div>' : sortedTxs.map(tx => {
+                    const txSt = laneStatus(task, tx);
+                    const verStr = tx.commitVersion !== undefined ? `v${tx.snapshotVersion}→v${tx.commitVersion}` : `v${tx.snapshotVersion}`;
+                    return `
+                      <div class="drawer-card">
+                        <div class="row-between">
+                          <span class="path">${esc(tx.txId)} · ${esc(tx.workerId)}</span>
+                          <span class="badge ${txSt.key}">${esc(tx.status)}</span>
+                        </div>
+                        <div class="meta-row">
+                          <span>${esc(verStr)}${tx.modelUsed ? ` · ${esc(tx.modelUsed)}` : ''}</span>
+                          <span>${(tx.tokensUsed || 0).toLocaleString()} tok</span>
+                        </div>
+                        <div class="meta-row">
+                          <span>开始 ${fmtTime(tx.startedAt)}${tx.endedAt ? ` · 结束 ${fmtTime(tx.endedAt)}` : ''}</span>
+                          <span>读${tx.readSet?.length ?? 0}/写${tx.writeSet?.length ?? 0}</span>
+                        </div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+
+                <div class="drawer-sec">
+                  <div class="drawer-sec-title">
+                    <span>ReadSet & WriteSet 文件清单</span>
+                    <span>读 ${readList.length} / 写 ${writeList.length}</span>
+                  </div>
+                  <div class="drawer-card">
+                    <div class="label">ReadSet（读取快照）</div>
+                    ${readList.length === 0 ? '<div class="desc">无读取记录</div>' : readList.map(r => `
+                      <div class="row-between">
+                        <span class="path">${esc(r.path)}</span>
+                        <span class="meta-row">snap v${r.snapshotVersion}</span>
+                      </div>
+                    `).join('')}
+                    <div class="label" style="margin-top:6px;">WriteSet（写入变更）</div>
+                    ${writeList.length === 0 ? '<div class="desc">无写入记录</div>' : writeList.map(w => `
+                      <div style="display:flex;flex-direction:column;gap:2px;">
+                        <div class="row-between">
+                          <span class="path">${esc(w.path)}</span>
+                          <span class="op-tag ${esc(w.operation)}">${esc(w.operation)}</span>
+                        </div>
+                        ${w.purpose ? `<div class="desc">${esc(w.purpose)}</div>` : ''}
+                      </div>
+                    `).join('')}
+                  </div>
+                </div>
+
+                <div class="drawer-sec">
+                  <div class="drawer-sec-title"><span>名下受保护产物（${artifacts.length}）</span></div>
+                  ${artifacts.length === 0 ? '<div class="drawer-card"><div class="desc">暂无名下留痕产物</div></div>' : artifacts.map(art => {
+                    const isProt = art.status === 'protected';
+                    const lbl = isProt ? '受保护' : art.status === 'ready' ? '已就绪' : '进行中';
+                    return `
+                      <div class="item ${isProt ? 'protected' : ''}">
+                        <div class="row-between">
+                          <span class="path">${esc(art.path)}</span>
+                          <span class="badge ${isProt || art.status === 'ready' ? 'committed' : 'queued'}">${lbl}</span>
+                        </div>
+                        <div class="meta-row">
+                          <span>${esc(art.ownerWorkerId)} · v${art.version}</span>
+                          <span>#${esc((art.contentHash || '').slice(0, 7))}</span>
+                        </div>
+                        <div class="desc">${esc(art.summary)}</div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+
+                <div class="drawer-sec">
+                  <div class="drawer-sec-title">
+                    <span>冲突与因果回滚详情</span>
+                    <span>${conflicts.length} 冲突 · ${causalUpstream.length + causalDownstream.length} 因果边</span>
+                  </div>
+                  ${conflicts.length === 0 && causalUpstream.length === 0 && causalDownstream.length === 0
+                    ? '<div class="drawer-card"><div class="desc">无冲突或因果回滚记录</div></div>'
+                    : [
+                        ...conflicts.map(rep => `
+                          <div class="item conflict">
+                            <div class="row-between">
+                              <span class="badge conflict-rerun">OCC 冲突 · v${rep.snapshotVersion}→v${rep.currentVersion}</span>
+                              <span class="meta-row">${fmtTime(rep.timestamp)}</span>
+                            </div>
+                            ${(rep.conflicts || []).map(c => `<div class="desc" style="color:var(--text);"><b>[${esc(CONFLICT_KIND_LABELS[c.kind] || c.kind)}]</b> <span class="path">${esc(c.path)}</span>：${esc(c.message)}</div>`).join('')}
+                            ${rep.rerunAdvice ? `<div class="desc">重跑建议：${esc(rep.rerunAdvice)}</div>` : ''}
+                          </div>
+                        `),
+                        ...causalUpstream.map(edge => `
+                          <div class="item causal">
+                            <div class="row-between"><span class="badge warn">上游因果触发</span><span class="meta-row">${fmtTime(edge.detectedAt)}</span></div>
+                            <div><b>${esc(edge.fromWorkerId)}</b> (${esc(edge.fromTaskId)}) → 本任务 · <span class="path">${esc(edge.path)}</span></div>
+                            <div class="desc">${esc(edge.reason)}</div>
+                          </div>
+                        `),
+                        ...causalDownstream.map(edge => `
+                          <div class="item causal">
+                            <div class="row-between"><span class="badge escalated">下游受污染任务</span><span class="meta-row">${fmtTime(edge.detectedAt)}</span></div>
+                            <div>本任务 → <b>${esc(edge.toWorkerId)}</b> (${esc(edge.toTaskId)}) · <span class="path">${esc(edge.path)}</span></div>
+                            <div class="desc">${esc(edge.reason)}</div>
+                          </div>
+                        `),
+                      ].join('')
+                  }
+                </div>
+              </div>
+              <div class="drawer-foot">
+                <span class="desc">乐观锁 expectedAttempt=${task.attempt}</span>
+                <div style="display:flex;gap:8px;">
+                  <button type="button" class="btn" data-action="close-drawer">关闭</button>
+                  <button type="button" class="btn btn-danger" data-rerun="${esc(task.taskId)}">↻ 重跑此任务</button>
+                </div>
+              </div>
+            </aside>
           </div>
         `;
       }
@@ -623,6 +1003,9 @@
           : sseMode === 'connecting' ? '连接中'
           : '离线';
         const dotClass = sseMode === 'live' ? 'live' : sseMode === 'local-sim' ? 'sim' : '';
+        const activeRun = snap?.run;
+        const canAbortRun = Boolean(activeRun && (activeRun.status === 'running' || activeRun.status === 'planning'));
+        if (!canAbortRun && abortConfirming) abortConfirming = false;
 
         appEl.innerHTML = `
           <header class="header">
@@ -633,6 +1016,15 @@
               ${statusBanner ? `<span class="toast">${esc(statusBanner)}</span>` : ''}
             </div>
             <div class="actions">
+              ${canAbortRun
+                ? (abortConfirming
+                    ? `<span class="abort-confirm">
+                        <span class="abort-hint">确认中止并安全排空 Worker？</span>
+                        <button class="btn btn-danger-solid" data-action="confirm-abort-run" ${aborting ? 'disabled' : ''}>${aborting ? '中止中...' : '确认中止'}</button>
+                        <button class="btn btn-ghost" data-action="cancel-abort-run" ${aborting ? 'disabled' : ''}>取消</button>
+                      </span>`
+                    : `<button class="btn btn-danger" data-action="ask-abort-run" ${aborting ? 'disabled' : ''}>⏹ 中止运行</button>`)
+                : ''}
               <button class="btn btn-primary" data-action="simulate" ${simulating ? 'disabled' : ''}>
                 ${simulating ? '运行中...' : '▶ 16并发模拟'}
               </button>
@@ -693,7 +1085,7 @@
                       const tok = tx?.tokensUsed ?? task.tokensUsed ?? 0;
                       const showRerun = st.key === 'conflict-rerun' || st.key === 'escalated';
                       return `
-                        <article class="lane" data-status="${st.key}">
+                        <article class="lane" data-status="${st.key}" data-inspect="${esc(task.taskId)}" title="点击查看任务详情">
                           <div class="row-between">
                             <span class="lane-title">${esc(task.title)}</span>
                             <span class="badge ${st.key}">${st.label}</span>
@@ -703,7 +1095,7 @@
                             <span>读${rCnt}/写${wCnt}</span>
                           </div>
                           <div class="meta-row">
-                            <span>第 ${task.attempt}/${task.maxAttempts} 次</span>
+                            <span>第 ${task.attempt}/${task.maxAttempts} 次${task.modelUsed ? ` · ${esc(task.modelUsed)}` : ''}</span>
                             <span>${tok.toLocaleString()} tok</span>
                           </div>
                           ${showRerun ? `<button class="rerun-btn" data-rerun="${esc(task.taskId)}">↻ 重跑</button>` : ''}
@@ -811,6 +1203,7 @@
           </main>
 
           ${renderSettingsModal()}
+          ${renderTaskDrawer()}
         `;
       }
 
@@ -918,12 +1311,26 @@
       async function saveSettings(form) {
         const fd = new FormData(form);
         const staggerRaw = Number(fd.get('spawnStaggerMs') ?? 300);
+        const nextRoleRoutes = { ...(configDraft.roleRoutes || {}) };
+        for (const roleDef of ROLE_ROUTE_DEFS) {
+          const m = String(fd.get(`roleModel_${roleDef.key}`) || '').trim();
+          const p = String(fd.get(`roleProvider_${roleDef.key}`) || '').trim();
+          if (m) {
+            const entry = { ...(nextRoleRoutes[roleDef.key] || {}), model: m };
+            if (p) entry.provider = p;
+            else delete entry.provider;
+            nextRoleRoutes[roleDef.key] = entry;
+          } else {
+            delete nextRoleRoutes[roleDef.key];
+          }
+        }
         configDraft = {
           workerModel: String(fd.get('workerModel') || 'deepseek-chat').trim(),
           workerProvider: String(fd.get('workerProvider') || '').trim(),
           supervisorModel: String(fd.get('supervisorModel') || 'deepseek-reasoner').trim(),
           fallbackModel: String(fd.get('fallbackModel') || '').trim(),
           fallbackProvider: '',
+          roleRoutes: nextRoleRoutes,
           maxConcurrency: Math.max(1, Math.min(20, Number(fd.get('maxConcurrency') || 6))),
           maxAttemptsPerTask: Math.max(1, Math.min(10, Number(fd.get('maxAttemptsPerTask') || 3))),
           maxWorkerTurns: configDraft.maxWorkerTurns,
@@ -958,9 +1365,91 @@
         }
       }
 
+      async function openTaskInspector(taskId) {
+        inspectedTaskId = taskId;
+        inspectorError = '';
+        inspectorData = buildLocalInspectorData(taskId);
+        if (location.protocol === 'file:' || sseMode === 'local-sim') {
+          inspectorLoading = false;
+          render();
+          return;
+        }
+        inspectorLoading = true;
+        render();
+        try {
+          const runQuery = state?.run?.runId ? `?runId=${encodeURIComponent(state.run.runId)}` : '';
+          const res = await fetch(`${API_BASE}/tasks/${encodeURIComponent(taskId)}${runQuery}`, {
+            headers: { Accept: 'application/json' },
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const json = await res.json();
+          if (inspectedTaskId !== taskId) return;
+          if (json && json.task) {
+            inspectorData = {
+              task: json.task,
+              transactions: Array.isArray(json.transactions) ? json.transactions : [],
+              artifacts: Array.isArray(json.artifacts) ? json.artifacts : [],
+              conflicts: Array.isArray(json.conflicts) ? json.conflicts : [],
+              causalDownstream: Array.isArray(json.causalDownstream) ? json.causalDownstream : [],
+              causalUpstream: Array.isArray(json.causalUpstream) ? json.causalUpstream : [],
+            };
+          }
+        } catch (err) {
+          if (inspectedTaskId !== taskId) return;
+          inspectorError = `获取详情接口失败：${err.message || err}`;
+        } finally {
+          if (inspectedTaskId === taskId) {
+            inspectorLoading = false;
+            render();
+          }
+        }
+      }
+
+      async function triggerAbortRun() {
+        const runId = state?.run?.runId;
+        if (!runId || aborting) return;
+        if (location.protocol === 'file:' || sseMode === 'local-sim') {
+          simAbortRequested = true;
+          if (state && state.run) state.run.status = 'aborted';
+          for (const t of (state?.tasks || [])) {
+            if (t.status === 'running' || t.status === 'ready') t.status = 'escalated';
+          }
+          abortConfirming = false;
+          statusBanner = '已安全中止本地演示运行';
+          state = normalize(state);
+          render();
+          return;
+        }
+        aborting = true;
+        statusBanner = '正在安全中止并排空活跃 Worker...';
+        render();
+        try {
+          const res = await fetch(`${API_BASE}/runs/${encodeURIComponent(runId)}/abort`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ reason: '用户在面板手动中止运行' }),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const json = await res.json();
+          const drained = typeof json.drainedWorkers === 'number' ? json.drainedWorkers : 0;
+          const snap = normalize(json.snapshot);
+          if (snap) state = snap;
+          statusBanner = `已安全中止运行（回收 ${drained} 个 Worker）`;
+          abortConfirming = false;
+          await fetchState();
+        } catch (err) {
+          statusBanner = `中止失败：${err.message || err}`;
+          abortConfirming = false;
+        } finally {
+          aborting = false;
+          render();
+        }
+      }
+
       async function runLocalFallbackSimulation() {
         const sleep = (ms) => new Promise(r => setTimeout(r, ms));
         const now = () => Date.now();
+        simAbortRequested = false;
         sseMode = 'local-sim';
         statusBanner = '正在运行 16 并发模拟...';
 
@@ -1071,7 +1560,8 @@
           transactions.push({ txId: `tx-rerun-${idx + 1}`, workerId: tasks[idx].assignedWorkerId, taskId: tasks[idx].taskId, snapshotVersion: 14, commitVersion: 15 + idx, status: 'committed', readSet: [{ path: idx === 1 ? 'desk/coffee.md' : 'src/auth.ts', snapshotVersion: 14 }], writeSet: [{ path: idx === 1 ? 'desk/cleanup.md' : 'src/order.ts', operation: 'modify', purpose: '基于最新快照重跑提交' }], tokensUsed: 310, startedAt: now(), endedAt: now() });
         }
         state.currentVersion = 17;
-        statusBanner = '16 并发模拟完成';
+        if (state.run && !simAbortRequested) state.run.status = 'completed';
+        statusBanner = simAbortRequested ? '已安全中止本地演示运行' : '16 并发模拟完成';
         state = normalize(state);
         render();
       }
@@ -1126,29 +1616,59 @@
           render();
           return;
         }
-        const el = ev.target.closest('[data-action],[data-filter],[data-rerun]');
+        if (ev.target?.dataset?.action === 'close-drawer-mask') {
+          inspectedTaskId = null;
+          inspectorData = null;
+          render();
+          return;
+        }
+        const rerunEl = ev.target.closest('[data-rerun]');
+        if (rerunEl?.dataset?.rerun) {
+          void triggerRerun(rerunEl.dataset.rerun);
+          return;
+        }
+        const el = ev.target.closest('[data-action],[data-filter],[data-inspect]');
         if (!el) return;
         if (el.dataset.action === 'simulate') { void triggerSimulation(); return; }
         if (el.dataset.action === 'refresh') { void fetchState(); return; }
         if (el.dataset.action === 'open-settings') { void openSettings(); return; }
         if (el.dataset.action === 'close-settings') { settingsOpen = false; render(); return; }
+        if (el.dataset.action === 'close-drawer') { inspectedTaskId = null; inspectorData = null; render(); return; }
+        if (el.dataset.action === 'ask-abort-run') { abortConfirming = true; render(); return; }
+        if (el.dataset.action === 'cancel-abort-run') { abortConfirming = false; render(); return; }
+        if (el.dataset.action === 'confirm-abort-run') { void triggerAbortRun(); return; }
         if (el.dataset.filter) { activeFilter = el.dataset.filter; render(); return; }
-        if (el.dataset.rerun) { void triggerRerun(el.dataset.rerun); }
+        if (el.dataset.inspect) { void openTaskInspector(el.dataset.inspect); }
       });
 
       appEl.addEventListener('change', (ev) => {
         const el = ev.target;
-        if (!el || el.dataset.action !== 'pick-worker-model' || !el.value) return;
+        if (!el || !el.value) return;
         const sep = el.value.indexOf('::');
         const provider = sep >= 0 ? el.value.slice(0, sep) : '';
         const model = sep >= 0 ? el.value.slice(sep + 2) : el.value;
         const form = appEl.querySelector('form[data-form="settings"]');
-        if (form) {
+        if (!form) return;
+        if (el.dataset.action === 'pick-worker-model') {
           const mIn = form.querySelector('input[name="workerModel"]');
           const pIn = form.querySelector('input[name="workerProvider"]');
           if (mIn) mIn.value = model;
           if (pIn && provider) pIn.value = provider;
+          return;
         }
+        if (el.dataset.action === 'pick-role-model' && el.dataset.role) {
+          const rk = el.dataset.role;
+          const mIn = form.querySelector(`input[name="roleModel_${rk}"]`);
+          const pIn = form.querySelector(`input[name="roleProvider_${rk}"]`);
+          if (mIn) mIn.value = model;
+          if (pIn) pIn.value = provider;
+        }
+      });
+
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Escape') return;
+        if (settingsOpen) { settingsOpen = false; render(); }
+        else if (inspectedTaskId) { inspectedTaskId = null; inspectorData = null; render(); }
       });
 
       appEl.addEventListener('submit', (ev) => {

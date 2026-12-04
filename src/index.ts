@@ -17,7 +17,7 @@ import {
   SwarmLedger,
   type LedgerStorage,
 } from './store/ledger.js';
-import type { SafeSwarmConfig } from './types.js';
+import type { ModelRouteSpec, RoleRouteConfig, SafeSwarmConfig } from './types.js';
 import type {
   Disposer,
   DshContext,
@@ -131,6 +131,44 @@ function openLedgerStorage(storageDir: string, inMemoryOnly: boolean): LedgerSto
   }
 }
 
+function normalizeModelRouteSpec(raw: unknown): ModelRouteSpec | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const model = typeof rec.model === 'string' ? rec.model.trim() : '';
+  if (!model) return null;
+  const spec: ModelRouteSpec = { model };
+  if (typeof rec.provider === 'string' && rec.provider.trim()) {
+    spec.provider = rec.provider.trim();
+  }
+  if (typeof rec.reasoningEffort === 'string' && rec.reasoningEffort.trim()) {
+    spec.reasoningEffort = rec.reasoningEffort.trim();
+  }
+  return spec;
+}
+
+function normalizeRoleRoutes(raw: unknown): Record<string, RoleRouteConfig> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, RoleRouteConfig> = {};
+  for (const [rawRole, rawRoute] of Object.entries(raw as Record<string, unknown>)) {
+    const role = rawRole.trim();
+    if (!role) continue;
+    const base = normalizeModelRouteSpec(rawRoute);
+    if (!base) continue;
+    const entry: RoleRouteConfig = { ...base };
+    const rawFallbacks = (rawRoute as Record<string, unknown>).fallbacks;
+    if (Array.isArray(rawFallbacks)) {
+      const fallbacks = rawFallbacks
+        .map((item) => normalizeModelRouteSpec(item))
+        .filter((item): item is ModelRouteSpec => item !== null);
+      if (fallbacks.length > 0) {
+        entry.fallbacks = fallbacks;
+      }
+    }
+    out[role] = entry;
+  }
+  return out;
+}
+
 function loadPersistedConfig(storageDir: string): Partial<LiveConfigSnapshot> {
   try {
     const filePath = join(storageDir, 'config.json');
@@ -190,6 +228,7 @@ export function createSafeSwarmRuntime(
     workerProvider: merged.workerProvider ?? '',
     fallbackModel: resolvedFallbackModel,
     fallbackProvider: resolvedFallbackProvider,
+    roleRoutes: normalizeRoleRoutes(merged.roleRoutes),
     maxConcurrency: merged.maxConcurrency ?? 6,
     maxAttemptsPerTask: merged.maxAttemptsPerTask ?? 3,
     maxWorkerTurns: merged.maxWorkerTurns ?? 12,
@@ -233,12 +272,15 @@ export function createSafeSwarmRuntime(
   const initialRoutes = buildRoutesFromLiveConfig();
   const scheduler = new WorkerPoolScheduler(ctx, ledger, occ, toolGuard, {
     ...liveConfig,
-    roleRoutes: merged.roleRoutes,
+    roleRoutes: liveConfig.roleRoutes,
     defaultWorkerRoute: initialRoutes.defaultWorkerRoute,
     fallbackWorkerRoute: initialRoutes.fallbackWorkerRoute,
   });
 
-  const getConfig = (): LiveConfigSnapshot => ({ ...liveConfig });
+  const getConfig = (): LiveConfigSnapshot => ({
+    ...liveConfig,
+    roleRoutes: structuredClone(liveConfig.roleRoutes),
+  });
 
   const updateConfig = (patch: Partial<LiveConfigSnapshot>): LiveConfigSnapshot => {
     if (typeof patch.supervisorModel === 'string' && patch.supervisorModel.trim()) {
@@ -255,6 +297,9 @@ export function createSafeSwarmRuntime(
     }
     if (typeof patch.fallbackProvider === 'string') {
       liveConfig.fallbackProvider = patch.fallbackProvider.trim();
+    }
+    if ('roleRoutes' in patch && patch.roleRoutes !== undefined) {
+      liveConfig.roleRoutes = normalizeRoleRoutes(patch.roleRoutes);
     }
     if (typeof patch.maxConcurrency === 'number' && Number.isFinite(patch.maxConcurrency)) {
       liveConfig.maxConcurrency = Math.max(1, Math.min(32, Math.floor(patch.maxConcurrency)));
