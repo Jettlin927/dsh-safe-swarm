@@ -1,0 +1,1166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>并发蜂群 · Safe Swarm</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --card: #ffffff;
+      --hover: #eef2f6;
+      --border: #e5e7eb;
+      --border-strong: #d1d5db;
+      --text: #111827;
+      --muted: #6b7280;
+      --dim: #9ca3af;
+      --brand: #2563eb;
+      --brand-fg: #ffffff;
+      --ok: #16a34a;
+      --ok-bg: rgba(22, 163, 74, 0.10);
+      --warn: #d97706;
+      --warn-bg: rgba(217, 119, 6, 0.11);
+      --err: #dc2626;
+      --err-bg: rgba(220, 38, 38, 0.09);
+      --info: #2563eb;
+      --info-bg: rgba(37, 99, 235, 0.10);
+      --purple: #7c3aed;
+      --purple-bg: rgba(124, 58, 237, 0.10);
+      --shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f141e;
+        --surface: #161d2b;
+        --card: #1b2436;
+        --hover: #222d42;
+        --border: #263248;
+        --border-strong: #33425e;
+        --text: #eef2f7;
+        --muted: #94a3b8;
+        --dim: #64748b;
+        --brand: #3b82f6;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --err: #f87171;
+        --info: #60a5fa;
+        --purple: #a78bfa;
+      }
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 18px 20px 28px;
+      line-height: 1.45;
+    }
+
+    .app {
+      max-width: 1420px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .title { font-size: 18px; font-weight: 700; letter-spacing: -0.2px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
+    .dot.live { background: var(--ok); }
+    .dot.sim { background: var(--info); }
+    .toast { font-size: 12px; color: var(--ok); font-weight: 500; }
+
+    .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    .btn:hover:not(:disabled) { background: var(--hover); border-color: var(--border-strong); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--brand);
+      border-color: transparent;
+      color: var(--brand-fg);
+      font-weight: 600;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--brand); filter: brightness(1.06); border-color: transparent; }
+    .btn-ghost { padding: 4px 10px; font-size: 12px; color: var(--muted); }
+
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 900px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); font-weight: 500; }
+    .kpi-val {
+      font-size: 22px;
+      font-weight: 700;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      line-height: 1.25;
+    }
+    .kpi-sub { font-size: 11px; color: var(--dim); }
+
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
+      gap: 14px;
+      align-items: start;
+    }
+    @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .panel-title { font-size: 13.5px; font-weight: 600; }
+    .filters { display: flex; gap: 5px; flex-wrap: wrap; }
+    .chip {
+      font-size: 11.5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+    }
+    .chip:hover { background: var(--hover); color: var(--text); }
+    .chip.active { background: var(--info-bg); border-color: var(--info); color: var(--info); font-weight: 600; }
+
+    .lanes {
+      padding: 12px;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
+      gap: 9px;
+      max-height: 640px;
+      overflow-y: auto;
+    }
+    .lane {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .lane[data-status="committed"] { border-left: 3px solid var(--ok); }
+    .lane[data-status="running"] { border-left: 3px solid var(--info); }
+    .lane[data-status="conflict-rerun"] { border-left: 3px solid var(--err); }
+    .lane[data-status="escalated"] { border-left: 3px solid var(--purple); }
+
+    .row-between { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .lane-title { font-size: 13px; font-weight: 600; line-height: 1.35; }
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .badge {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    .badge.queued { background: var(--hover); color: var(--muted); }
+    .badge.running { background: var(--info-bg); color: var(--info); }
+    .badge.committed { background: var(--ok-bg); color: var(--ok); }
+    .badge.conflict-rerun { background: var(--err-bg); color: var(--err); }
+    .badge.escalated { background: var(--purple-bg); color: var(--purple); }
+    .badge.warn { background: var(--warn-bg); color: var(--warn); }
+
+    .rerun-btn {
+      align-self: flex-end;
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--err);
+      background: transparent;
+      color: var(--err);
+      cursor: pointer;
+    }
+    .rerun-btn:hover { background: var(--err-bg); }
+
+    .right-col { display: flex; flex-direction: column; gap: 14px; }
+    .list {
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 300px;
+      overflow-y: auto;
+    }
+    .item {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+    }
+    .item.protected { border-left: 3px solid var(--ok); }
+    .item.conflict { border-left: 3px solid var(--err); }
+    .item.causal { border-left: 3px solid var(--warn); }
+    .item.info { border-left: 3px solid var(--info); }
+    .item.breaker { border-left: 3px solid var(--purple); }
+    .path { font-family: var(--mono); font-size: 12px; font-weight: 600; word-break: break-all; }
+    .desc { color: var(--muted); font-size: 11.5px; line-height: 1.4; }
+    .symbols { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+    .sym {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--info-bg);
+      color: var(--info);
+    }
+    .rewind-tag {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--err-bg);
+      color: var(--err);
+      margin-top: 2px;
+      align-self: flex-start;
+    }
+    .empty { padding: 28px 14px; text-align: center; color: var(--dim); font-size: 12.5px; }
+
+    /* 设置弹窗 */
+    .modal-mask {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 9999;
+      padding: 16px;
+    }
+    .modal {
+      width: 100%;
+      max-width: 520px;
+      max-height: 88vh;
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+    .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; }
+    @media (max-width: 540px) { .form-grid { grid-template-columns: 1fr; } }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .label { font-size: 12px; font-weight: 600; color: var(--muted); }
+    .input, .select {
+      width: 100%;
+      padding: 7px 10px;
+      font-size: 12.5px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      outline: none;
+    }
+    .input:focus, .select:focus { border-color: var(--brand); }
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 11px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--card);
+    }
+    .modal-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <div id="app" class="app"></div>
+
+  <script>
+    (() => {
+      const API_BASE = '/dsh-safe-swarm/api';
+      const appEl = document.getElementById('app');
+
+      const FILTER_LABELS = {
+        all: '全部',
+        running: '运行中',
+        committed: '已提交',
+        'conflict-rerun': '冲突重跑',
+        queued: '排队中',
+        escalated: '已上报',
+      };
+      const EVENT_LABELS = {
+        TX_CONFLICT_ABORT: '冲突拦截',
+        CAUSAL_ROLLBACK: '因果回滚',
+        TOOL_GUARD_BLOCKED: '写保护拦截',
+        WORKER_ESCALATED: '上报主管',
+        DISK_ROLLBACK: '物理回滚',
+        ORPHAN_RECOVERED: '孤儿恢复',
+        WATCHDOG_TIMEOUT: '看门狗超时',
+        CIRCUIT_BREAKER_OPEN: '通道熔断',
+        TX_COMMITTED: '事务提交',
+        RUN_CREATED: '任务启动',
+      };
+
+      let state = null;
+      let sseMode = 'connecting';
+      let activeFilter = 'all';
+      let simulating = false;
+      let statusBanner = '';
+      let eventSource = null;
+      let refreshTimer = null;
+      let refreshInFlight = false;
+      let pendingRefresh = false;
+
+      let settingsOpen = false;
+      let settingsLoading = false;
+      let settingsSaving = false;
+      let settingsMsg = '';
+      let availableModels = [];
+      let configDraft = {
+        supervisorModel: 'deepseek-reasoner',
+        workerModel: 'deepseek-chat',
+        workerProvider: '',
+        fallbackModel: '',
+        fallbackProvider: '',
+        maxConcurrency: 6,
+        maxAttemptsPerTask: 3,
+        maxWorkerTurns: 12,
+        maxWorkerTokens: 32000,
+        enableStrictContractCheck: true,
+        enableDiskRollback: true,
+        maxAttemptSeconds: 300,
+        idleTimeoutSeconds: 90,
+        spawnStaggerMs: 300,
+      };
+
+      function esc(v) {
+        return String(v ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function fmtTime(ts) {
+        if (!ts) return '--:--:--';
+        try { return new Date(ts).toTimeString().slice(0, 8); } catch { return '--:--:--'; }
+      }
+
+      function laneStatus(task, tx) {
+        if (task.status === 'escalated' || task.status === 'failed' || tx?.status === 'escalated') {
+          return { key: 'escalated', label: '已上报' };
+        }
+        if (task.status === 'conflict_rerun' || tx?.status === 'tainted_rerun' || tx?.status === 'aborted') {
+          return { key: 'conflict-rerun', label: '冲突重跑' };
+        }
+        if (task.status === 'committed' || tx?.status === 'committed') {
+          return { key: 'committed', label: '已提交' };
+        }
+        if (task.status === 'running' || tx?.status === 'active' || tx?.status === 'validating') {
+          return { key: 'running', label: '运行中' };
+        }
+        return { key: 'queued', label: '排队中' };
+      }
+
+      function normalize(raw) {
+        if (!raw || typeof raw !== 'object') return null;
+        const c = raw.state && typeof raw.state === 'object' ? raw.state : raw;
+        if (!Array.isArray(c.tasks) && !Array.isArray(c.transactions)) return null;
+        const tasks = c.tasks || [];
+        const transactions = c.transactions || [];
+        const artifacts = c.artifacts || [];
+        const causalEdges = c.causalEdges || [];
+        const recentEvents = c.recentEvents || [];
+        const stats = c.stats || {
+          totalTasks: tasks.length,
+          pendingTasks: tasks.filter(t => t.status === 'pending').length,
+          readyTasks: tasks.filter(t => t.status === 'ready').length,
+          runningTasks: tasks.filter(t => t.status === 'running').length,
+          committedTasks: tasks.filter(t => t.status === 'committed').length,
+          conflictRerunTasks: tasks.filter(t => t.status === 'conflict_rerun').length,
+          failedTasks: tasks.filter(t => t.status === 'failed').length,
+          escalatedTasks: tasks.filter(t => t.status === 'escalated').length,
+          totalTransactions: transactions.length,
+          committedTransactions: transactions.filter(t => t.status === 'committed').length,
+          abortedTransactions: transactions.filter(t => t.status === 'aborted').length,
+          taintedReruns: transactions.filter(t => t.status === 'tainted_rerun').length,
+          protectedArtifacts: artifacts.filter(a => a.status === 'protected' || a.status === 'ready').length,
+          totalTokensUsed: tasks.reduce((s, t) => s + (t.tokensUsed || 0), 0),
+        };
+        return {
+          run: c.run || null,
+          currentVersion: typeof c.currentVersion === 'number' ? c.currentVersion : 0,
+          tasks,
+          transactions,
+          artifacts,
+          causalEdges,
+          recentEvents,
+          stats,
+        };
+      }
+
+      function renderSettingsModal() {
+        if (!settingsOpen) return '';
+        const modelOpts = availableModels
+          .map(m => `<option value="${esc(m.model)}">${esc(m.label)}</option>`)
+          .join('');
+        return `
+          <div class="modal-mask" data-action="close-settings-mask">
+            <div class="modal" role="dialog" aria-label="插件设置">
+              <div class="modal-head">
+                <span style="font-size:15px;font-weight:700;">⚙ 插件设置</span>
+                <button class="btn btn-ghost" data-action="close-settings">✕</button>
+              </div>
+              <form class="modal-body" data-form="settings">
+                ${settingsLoading ? '<div class="empty">正在读取配置...</div>' : `
+                  <datalist id="local-models">${modelOpts}</datalist>
+                  ${availableModels.length ? `
+                    <div class="field">
+                      <label class="label">快速选择本机 Worker 模型</label>
+                      <select class="select" data-action="pick-worker-model">
+                        <option value="">-- 从已配置模型一键填入 --</option>
+                        ${availableModels.map(m => `<option value="${esc(m.provider)}::${esc(m.model)}" ${m.model === configDraft.workerModel ? 'selected' : ''}>${esc(m.label)}</option>`).join('')}
+                      </select>
+                    </div>
+                  ` : ''}
+                  <div class="form-grid">
+                    <div class="field">
+                      <label class="label">Worker 模型</label>
+                      <input class="input" name="workerModel" list="local-models" value="${esc(configDraft.workerModel)}" />
+                    </div>
+                    <div class="field">
+                      <label class="label">Worker 提供商（可选）</label>
+                      <input class="input" name="workerProvider" value="${esc(configDraft.workerProvider)}" />
+                    </div>
+                    <div class="field">
+                      <label class="label">Supervisor 模型</label>
+                      <input class="input" name="supervisorModel" list="local-models" value="${esc(configDraft.supervisorModel)}" />
+                    </div>
+                    <div class="field">
+                      <label class="label">备用模型</label>
+                      <input class="input" name="fallbackModel" list="local-models" value="${esc(configDraft.fallbackModel)}" />
+                    </div>
+                    <div class="field">
+                      <label class="label">最大并发数</label>
+                      <input class="input" type="number" name="maxConcurrency" min="1" max="20" value="${esc(configDraft.maxConcurrency)}" />
+                    </div>
+                    <div class="field">
+                      <label class="label">单任务最大重试</label>
+                      <input class="input" type="number" name="maxAttemptsPerTask" min="1" max="10" value="${esc(configDraft.maxAttemptsPerTask)}" />
+                    </div>
+                    <div class="field">
+                      <label class="label">单任务最大 Token</label>
+                      <input class="input" type="number" name="maxWorkerTokens" min="1000" max="200000" step="1000" value="${esc(configDraft.maxWorkerTokens)}" />
+                    </div>
+                    <div class="field">
+                      <label class="label">单次硬超时 (秒)</label>
+                      <input class="input" type="number" name="maxAttemptSeconds" min="10" max="3600" value="${esc(configDraft.maxAttemptSeconds)}" />
+                    </div>
+                    <div class="field">
+                      <label class="label">静默超时 (秒)</label>
+                      <input class="input" type="number" name="idleTimeoutSeconds" min="5" max="1800" value="${esc(configDraft.idleTimeoutSeconds)}" />
+                    </div>
+                    <div class="field">
+                      <label class="label">并发错峰间隔 (ms)</label>
+                      <input class="input" type="number" name="spawnStaggerMs" min="0" max="10000" step="50" value="${esc(configDraft.spawnStaggerMs)}" />
+                    </div>
+                  </div>
+                  <label class="switch-row">
+                    <span class="label" style="color:var(--text);">开启跨文件契约校验</span>
+                    <input type="checkbox" name="enableStrictContractCheck" ${configDraft.enableStrictContractCheck ? 'checked' : ''} />
+                  </label>
+                  <label class="switch-row">
+                    <span class="label" style="color:var(--text);">开启物理磁盘回滚（OCC 冲突自动还原脏写）</span>
+                    <input type="checkbox" name="enableDiskRollback" ${configDraft.enableDiskRollback ? 'checked' : ''} />
+                  </label>
+                `}
+                <div class="modal-foot">
+                  <span class="toast">${esc(settingsMsg)}</span>
+                  <div style="display:flex;gap:8px;">
+                    <button type="button" class="btn" data-action="close-settings">取消</button>
+                    <button type="submit" class="btn btn-primary" ${settingsSaving ? 'disabled' : ''}>${settingsSaving ? '保存中...' : '保存设置'}</button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </div>
+        `;
+      }
+
+      function render() {
+        const snap = state;
+        const stats = snap?.stats;
+        const tasks = snap?.tasks || [];
+        const txs = snap?.transactions || [];
+        const artifacts = snap?.artifacts || [];
+        const causalEdges = snap?.causalEdges || [];
+        const events = snap?.recentEvents || [];
+
+        const latestTx = new Map();
+        for (const tx of txs) {
+          const prev = latestTx.get(tx.taskId);
+          if (!prev || tx.startedAt >= prev.startedAt) latestTx.set(tx.taskId, tx);
+        }
+
+        const filteredTasks = tasks.filter(t => {
+          if (activeFilter === 'all') return true;
+          return laneStatus(t, latestTx.get(t.taskId)).key === activeFilter;
+        });
+
+        const conflictEvents = events
+          .filter(e =>
+            e.type === 'TX_CONFLICT_ABORT' ||
+            e.type === 'CAUSAL_ROLLBACK' ||
+            e.type === 'TOOL_GUARD_BLOCKED' ||
+            e.type === 'WORKER_ESCALATED' ||
+            e.type === 'DISK_ROLLBACK' ||
+            e.type === 'ORPHAN_RECOVERED' ||
+            e.type === 'WATCHDOG_TIMEOUT' ||
+            e.type === 'CIRCUIT_BREAKER_OPEN'
+          )
+          .slice(-24)
+          .reverse();
+
+        const modeLabel =
+          sseMode === 'live' ? '实时连接'
+          : sseMode === 'local-sim' ? '本地演示'
+          : sseMode === 'connecting' ? '连接中'
+          : '离线';
+        const dotClass = sseMode === 'live' ? 'live' : sseMode === 'local-sim' ? 'sim' : '';
+
+        appEl.innerHTML = `
+          <header class="header">
+            <div class="header-left">
+              <span class="title">并发蜂群</span>
+              <button class="btn btn-ghost" data-action="open-settings">⚙ 插件设置</button>
+              <span class="pill"><span class="dot ${dotClass}"></span>${esc(modeLabel)} · v${esc(snap?.currentVersion ?? 0)}</span>
+              ${statusBanner ? `<span class="toast">${esc(statusBanner)}</span>` : ''}
+            </div>
+            <div class="actions">
+              <button class="btn btn-primary" data-action="simulate" ${simulating ? 'disabled' : ''}>
+                ${simulating ? '运行中...' : '▶ 16并发模拟'}
+              </button>
+              <button class="btn" data-action="refresh">刷新</button>
+            </div>
+          </header>
+
+          <section class="kpis">
+            <div class="kpi">
+              <span class="kpi-label">已完成</span>
+              <span class="kpi-val" style="color:var(--ok)">${stats?.committedTasks ?? 0}/${stats?.totalTasks ?? 0}</span>
+              <span class="kpi-sub">运行中 ${stats?.runningTasks ?? 0} · 排队 ${(stats?.pendingTasks ?? 0) + (stats?.readyTasks ?? 0)}</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">事务提交</span>
+              <span class="kpi-val">${stats?.committedTransactions ?? 0}</span>
+              <span class="kpi-sub">当前快照 v${snap?.currentVersion ?? 0}</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">冲突重跑</span>
+              <span class="kpi-val" style="color:var(--err)">${(stats?.abortedTransactions ?? 0) + (stats?.taintedReruns ?? 0)}</span>
+              <span class="kpi-sub">已上报 ${stats?.escalatedTasks ?? 0}</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">受保护产物</span>
+              <span class="kpi-val" style="color:var(--warn)">${stats?.protectedArtifacts ?? 0}</span>
+              <span class="kpi-sub">已留痕防覆盖</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Token 消耗</span>
+              <span class="kpi-val">${(stats?.totalTokensUsed ?? 0).toLocaleString()}</span>
+              <span class="kpi-sub">${esc(snap?.run?.workerModel || configDraft.workerModel)}</span>
+            </div>
+          </section>
+
+          <main class="grid">
+            <section class="panel">
+              <div class="panel-head">
+                <span class="panel-title">并发任务泳道（${filteredTasks.length}）</span>
+                <div class="filters">
+                  ${['all', 'running', 'committed', 'conflict-rerun', 'queued', 'escalated'].map(f =>
+                    `<button class="chip ${activeFilter === f ? 'active' : ''}" data-filter="${f}">${FILTER_LABELS[f]}</button>`
+                  ).join('')}
+                </div>
+              </div>
+              <div class="lanes">
+                ${filteredTasks.length === 0
+                  ? '<div class="empty">暂无任务，点击右上角「▶ 16并发模拟」查看防踩踏与因果局部回滚演示。</div>'
+                  : filteredTasks.map(task => {
+                      const tx = latestTx.get(task.taskId);
+                      const st = laneStatus(task, tx);
+                      const wid = tx?.workerId || task.assignedWorkerId || '待分配';
+                      const verStr = tx
+                        ? (tx.commitVersion !== undefined ? `v${tx.snapshotVersion}→v${tx.commitVersion}` : `v${tx.snapshotVersion}`)
+                        : '-';
+                      const rCnt = tx?.readSet?.length ?? 0;
+                      const wCnt = tx?.writeSet?.length ?? 0;
+                      const tok = tx?.tokensUsed ?? task.tokensUsed ?? 0;
+                      const showRerun = st.key === 'conflict-rerun' || st.key === 'escalated';
+                      return `
+                        <article class="lane" data-status="${st.key}">
+                          <div class="row-between">
+                            <span class="lane-title">${esc(task.title)}</span>
+                            <span class="badge ${st.key}">${st.label}</span>
+                          </div>
+                          <div class="meta-row">
+                            <span>${esc(wid)} · ${esc(verStr)}</span>
+                            <span>读${rCnt}/写${wCnt}</span>
+                          </div>
+                          <div class="meta-row">
+                            <span>第 ${task.attempt}/${task.maxAttempts} 次</span>
+                            <span>${tok.toLocaleString()} tok</span>
+                          </div>
+                          ${showRerun ? `<button class="rerun-btn" data-rerun="${esc(task.taskId)}">↻ 重跑</button>` : ''}
+                        </article>
+                      `;
+                    }).join('')
+                }
+              </div>
+            </section>
+
+            <aside class="right-col">
+              <section class="panel">
+                <div class="panel-head">
+                  <span class="panel-title">产物留痕（${artifacts.length}）</span>
+                </div>
+                <div class="list">
+                  ${artifacts.length === 0
+                    ? '<div class="empty">暂无留痕产物</div>'
+                    : artifacts.slice().reverse().map(art => {
+                        const exportsList = art.contract?.exports || [];
+                        const configKeys = art.contract?.configKeys || [];
+                        const isProt = art.status === 'protected';
+                        const label = isProt ? '受保护' : art.status === 'ready' ? '已就绪' : '进行中';
+                        return `
+                          <div class="item ${isProt ? 'protected' : ''}">
+                            <div class="row-between">
+                              <span class="path">${esc(art.path)}</span>
+                              <span class="badge ${isProt || art.status === 'ready' ? 'committed' : 'queued'}">${label}</span>
+                            </div>
+                            <div class="meta-row">
+                              <span>${esc(art.ownerWorkerId)} · v${art.version}</span>
+                              <span>#${esc((art.contentHash || '').slice(0, 7))}</span>
+                            </div>
+                            <div class="desc">${esc(art.summary)}</div>
+                            ${exportsList.length || configKeys.length ? `
+                              <div class="symbols">
+                                ${exportsList.slice(0, 3).map(s => `<span class="sym">${esc(s.name)}</span>`).join('')}
+                                ${configKeys.slice(0, 3).map(k => `<span class="sym">${esc(k.key)}</span>`).join('')}
+                              </div>
+                            ` : ''}
+                          </div>
+                        `;
+                      }).join('')
+                  }
+                </div>
+              </section>
+
+              <section class="panel">
+                <div class="panel-head">
+                  <span class="panel-title">冲突与局部回滚（${conflictEvents.length + causalEdges.length}）</span>
+                </div>
+                <div class="list">
+                  ${conflictEvents.length === 0 && causalEdges.length === 0
+                    ? '<div class="empty">暂无冲突或回滚记录</div>'
+                    : [
+                        ...conflictEvents.map(ev => {
+                          const rewound = Array.isArray(ev.payload?.contaminatedWorkerIds)
+                            ? ev.payload.contaminatedWorkerIds.join(', ')
+                            : '';
+                          const restored = Array.isArray(ev.payload?.restoredPaths) ? ev.payload.restoredPaths : [];
+                          const deleted = Array.isArray(ev.payload?.deletedPaths) ? ev.payload.deletedPaths : [];
+                          const rbFiles = [...restored.map(p => `还原:${p}`), ...deleted.map(p => `清理:${p}`)];
+                          const msg = ev.payload?.message || ev.payload?.reason || ev.payload?.rerunAdvice || '';
+                          const itemCls =
+                            ev.type === 'DISK_ROLLBACK' || ev.type === 'WATCHDOG_TIMEOUT' ? 'causal'
+                            : ev.type === 'ORPHAN_RECOVERED' ? 'info'
+                            : ev.type === 'CIRCUIT_BREAKER_OPEN' || ev.type === 'WORKER_ESCALATED' ? 'breaker'
+                            : 'conflict';
+                          const badgeCls =
+                            ev.type === 'DISK_ROLLBACK' || ev.type === 'WATCHDOG_TIMEOUT' ? 'warn'
+                            : ev.type === 'ORPHAN_RECOVERED' ? 'running'
+                            : ev.type === 'CIRCUIT_BREAKER_OPEN' || ev.type === 'WORKER_ESCALATED' ? 'escalated'
+                            : 'conflict-rerun';
+                          return `
+                            <div class="item ${itemCls}">
+                              <div class="row-between">
+                                <span class="badge ${badgeCls}">${esc(EVENT_LABELS[ev.type] || ev.type)}</span>
+                                <span class="meta-row">${fmtTime(ev.timestamp)}</span>
+                              </div>
+                              <div>
+                                <b>${esc(ev.workerId || ev.actorId)}</b>
+                                ${ev.path ? ` · <span class="path">${esc(ev.path)}</span>` : ''}
+                              </div>
+                              ${msg ? `<div class="desc">${esc(msg)}</div>` : ''}
+                              ${rbFiles.length ? `<div class="symbols">${rbFiles.slice(0, 6).map(f => `<span class="sym">${esc(f)}</span>`).join('')}</div>` : ''}
+                              ${rewound ? `<span class="rewind-tag">仅重跑：${esc(rewound)}</span>` : ''}
+                            </div>
+                          `;
+                        }),
+                        ...causalEdges.slice(-8).reverse().map(edge => `
+                          <div class="item causal">
+                            <div class="row-between">
+                              <span class="badge escalated">因果依赖</span>
+                              <span class="meta-row">${fmtTime(edge.detectedAt)}</span>
+                            </div>
+                            <div><b>${esc(edge.fromWorkerId)}</b> → <b>${esc(edge.toWorkerId)}</b> · <span class="path">${esc(edge.path)}</span></div>
+                            <div class="desc">${esc(edge.reason)}</div>
+                          </div>
+                        `),
+                      ].join('')
+                  }
+                </div>
+              </section>
+            </aside>
+          </main>
+
+          ${renderSettingsModal()}
+        `;
+      }
+
+      async function fetchState() {
+        if (location.protocol === 'file:') {
+          sseMode = state ? 'local-sim' : 'offline';
+          render();
+          return;
+        }
+        if (refreshInFlight) {
+          pendingRefresh = true;
+          return;
+        }
+        refreshInFlight = true;
+        try {
+          const res = await fetch(`${API_BASE}/state`, { headers: { Accept: 'application/json' } });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = normalize(await res.json());
+          if (data) { state = data; render(); }
+        } catch {
+          if (sseMode !== 'local-sim') sseMode = 'offline';
+          render();
+        } finally {
+          refreshInFlight = false;
+          if (pendingRefresh) {
+            pendingRefresh = false;
+            void fetchState();
+          }
+        }
+      }
+
+      function scheduleRefresh() {
+        if (refreshTimer !== null) return;
+        refreshTimer = setTimeout(() => {
+          refreshTimer = null;
+          void fetchState();
+        }, 200);
+      }
+
+      function connectSse() {
+        if (location.protocol === 'file:' || typeof EventSource === 'undefined') {
+          sseMode = 'offline';
+          render();
+          return;
+        }
+        if (eventSource) return;
+        try {
+          const handleSseMessage = (ev) => {
+            try {
+              const parsed = JSON.parse(ev.data);
+              const snap = normalize(parsed);
+              if (snap) { state = snap; render(); return; }
+              if (parsed && parsed.type) {
+                if (state) {
+                  state.recentEvents = [...state.recentEvents.slice(-79), parsed];
+                  render();
+                }
+                scheduleRefresh();
+              }
+            } catch {}
+          };
+          eventSource = new EventSource(`${API_BASE}/events`);
+          eventSource.onopen = () => { sseMode = 'live'; render(); };
+          eventSource.onmessage = handleSseMessage;
+          eventSource.addEventListener('snapshot', handleSseMessage);
+          eventSource.addEventListener('swarm-event', handleSseMessage);
+          eventSource.onerror = () => {
+            if (sseMode !== 'local-sim') sseMode = 'offline';
+            render();
+          };
+        } catch {
+          sseMode = 'offline';
+          render();
+        }
+      }
+
+      async function openSettings() {
+        settingsOpen = true;
+        settingsMsg = '';
+        if (location.protocol === 'file:') {
+          render();
+          return;
+        }
+        settingsLoading = true;
+        render();
+        try {
+          const res = await fetch(`${API_BASE}/config`, { headers: { Accept: 'application/json' } });
+          if (res.ok) {
+            const json = await res.json();
+            if (json.config) configDraft = { ...configDraft, ...json.config };
+            if (Array.isArray(json.availableModels)) {
+              availableModels = json.availableModels.map(m =>
+                typeof m === 'string'
+                  ? { provider: '', model: m, label: m }
+                  : { provider: m.provider || m.providerId || '', model: m.model || m.id || '', label: m.label || (m.provider ? `${m.provider} / ${m.model || m.id}` : (m.model || m.id)) }
+              ).filter(m => m.model);
+            }
+          }
+        } catch {} finally {
+          settingsLoading = false;
+          render();
+        }
+      }
+
+      async function saveSettings(form) {
+        const fd = new FormData(form);
+        const staggerRaw = Number(fd.get('spawnStaggerMs') ?? 300);
+        configDraft = {
+          workerModel: String(fd.get('workerModel') || 'deepseek-chat').trim(),
+          workerProvider: String(fd.get('workerProvider') || '').trim(),
+          supervisorModel: String(fd.get('supervisorModel') || 'deepseek-reasoner').trim(),
+          fallbackModel: String(fd.get('fallbackModel') || '').trim(),
+          fallbackProvider: '',
+          maxConcurrency: Math.max(1, Math.min(20, Number(fd.get('maxConcurrency') || 6))),
+          maxAttemptsPerTask: Math.max(1, Math.min(10, Number(fd.get('maxAttemptsPerTask') || 3))),
+          maxWorkerTurns: configDraft.maxWorkerTurns,
+          maxWorkerTokens: Math.max(1000, Number(fd.get('maxWorkerTokens') || 32000)),
+          enableStrictContractCheck: fd.get('enableStrictContractCheck') === 'on',
+          enableDiskRollback: fd.get('enableDiskRollback') === 'on',
+          maxAttemptSeconds: Math.max(10, Math.min(3600, Number(fd.get('maxAttemptSeconds') || 300))),
+          idleTimeoutSeconds: Math.max(5, Math.min(1800, Number(fd.get('idleTimeoutSeconds') || 90))),
+          spawnStaggerMs: Number.isFinite(staggerRaw) ? Math.max(0, Math.min(10000, staggerRaw)) : 300,
+        };
+        if (location.protocol === 'file:') {
+          settingsMsg = '已保存（本地预览）';
+          render();
+          return;
+        }
+        settingsSaving = true;
+        render();
+        try {
+          const res = await fetch(`${API_BASE}/config`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(configDraft),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          settingsMsg = '已保存，立即生效';
+          statusBanner = '设置已生效';
+        } catch (err) {
+          settingsMsg = `保存失败：${err.message || err}`;
+        } finally {
+          settingsSaving = false;
+          render();
+        }
+      }
+
+      async function runLocalFallbackSimulation() {
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+        const now = () => Date.now();
+        sseMode = 'local-sim';
+        statusBanner = '正在运行 16 并发模拟...';
+
+        const titles = [
+          '买咖啡放桌上', '清理桌面', '升级鉴权接口为异步', '实现订单结算',
+          '生成订单发票', '重构用户资料模块', '商品目录缓存层', '支付回调验签',
+          '限流中间件', '日志脱敏过滤器', '指标埋点上报', '健康检查路由',
+          '配置校验器', '邮件模板渲染', '导出 CSV 报表', '汇总 API 文档',
+        ];
+
+        const tasks = titles.map((title, i) => ({
+          taskId: `task-${String(i + 1).padStart(2, '0')}`,
+          title,
+          role: i === 1 ? 'cleaner' : 'worker',
+          deps: i === 4 ? ['task-04'] : [],
+          status: i < 6 ? 'running' : 'ready',
+          assignedWorkerId: `worker-${String(i + 1).padStart(2, '0')}`,
+          attempt: 1,
+          maxAttempts: 3,
+          tokensUsed: 420 + i * 95,
+        }));
+
+        const transactions = tasks.slice(0, 6).map((t, i) => ({
+          txId: `tx-${i + 1}`,
+          workerId: t.assignedWorkerId,
+          taskId: t.taskId,
+          snapshotVersion: 1,
+          status: 'active',
+          readSet: [{ path: i === 1 ? 'desk/coffee.md' : i === 3 ? 'src/auth.ts' : `src/m${i}.ts`, snapshotVersion: 1 }],
+          writeSet: [],
+          tokensUsed: t.tokensUsed,
+          startedAt: now(),
+        }));
+
+        state = normalize({
+          run: { runId: 'demo-16w', goal: '16 并发防踩踏演示', status: 'running', supervisorModel: configDraft.supervisorModel, workerModel: configDraft.workerModel, maxConcurrency: 6, currentVersion: 1 },
+          currentVersion: 1,
+          tasks,
+          transactions,
+          artifacts: [],
+          causalEdges: [],
+          recentEvents: [],
+        });
+        render();
+        await sleep(700);
+
+        tasks[0].status = 'committed';
+        transactions[0].status = 'committed';
+        transactions[0].commitVersion = 2;
+        transactions[0].writeSet = [{ path: 'desk/coffee.md', operation: 'create', purpose: '放置冰燕麦拿铁' }];
+
+        tasks[2].status = 'committed';
+        transactions[2].status = 'committed';
+        transactions[2].commitVersion = 3;
+        transactions[2].writeSet = [{ path: 'src/auth.ts', operation: 'modify', purpose: '升级异步鉴权' }];
+
+        state.currentVersion = 3;
+        state.artifacts.push(
+          {
+            artifactId: 'art-coffee', taskId: 'task-01', ownerWorkerId: 'worker-01',
+            path: 'desk/coffee.md', status: 'protected', contentHash: 'a8f31c9d',
+            summary: '刚买好的冰燕麦拿铁（受保护，禁止清理）', version: 2,
+            contract: { path: 'desk/coffee.md', language: 'text', exports: [], configKeys: [] }, updatedAt: now(),
+          },
+          {
+            artifactId: 'art-auth', taskId: 'task-03', ownerWorkerId: 'worker-03',
+            path: 'src/auth.ts', status: 'protected', contentHash: '91bc47e0',
+            summary: 'verifyToken 升级为异步并新增必填 opts 参数', version: 3,
+            contract: { path: 'src/auth.ts', language: 'ts', exports: [{ name: 'verifyToken', kind: 'async_function', signature: 'async verifyToken(token, opts)' }], configKeys: [] }, updatedAt: now(),
+          }
+        );
+        state = normalize(state);
+        render();
+        await sleep(850);
+
+        tasks[1].status = 'conflict_rerun'; tasks[1].attempt = 2; transactions[1].status = 'aborted';
+        tasks[3].status = 'conflict_rerun'; tasks[3].attempt = 2; transactions[3].status = 'aborted';
+        tasks[4].status = 'conflict_rerun'; tasks[4].attempt = 2; transactions[4].status = 'tainted_rerun';
+
+        state.causalEdges.push(
+          { fromWorkerId: 'worker-01', fromTaskId: 'task-01', toWorkerId: 'worker-02', toTaskId: 'task-02', path: 'desk/coffee.md', reason: '试图删除受保护产物，咖啡已拦截保护', detectedAt: now() },
+          { fromWorkerId: 'worker-03', fromTaskId: 'task-03', toWorkerId: 'worker-04', toTaskId: 'task-04', path: 'src/auth.ts', reason: '跨文件函数签名不兼容（verifyToken）', detectedAt: now() },
+          { fromWorkerId: 'worker-04', fromTaskId: 'task-04', toWorkerId: 'worker-05', toTaskId: 'task-05', path: 'src/order.ts', reason: '下游任务受污染，随上游一并局部回滚', detectedAt: now() }
+        );
+        state.recentEvents.push(
+          { seq: 4, type: 'TX_CONFLICT_ABORT', actorId: 'occ-engine', workerId: 'worker-02', path: 'desk/coffee.md', payload: { message: '已拦截清理任务误删受保护咖啡，仅重跑 worker-02', contaminatedWorkerIds: ['worker-02'] }, timestamp: now() },
+          { seq: 5, type: 'CAUSAL_ROLLBACK', actorId: 'occ-engine', workerId: 'worker-04', path: 'src/order.ts', payload: { message: '跨文件签名破坏，仅回滚受污染下游，其余 11 个并发任务不受影响', contaminatedWorkerIds: ['worker-04', 'worker-05'] }, timestamp: now() },
+          { seq: 6, type: 'DISK_ROLLBACK', actorId: 'occ-engine', workerId: 'worker-04', path: 'src/order.ts', payload: { message: '已校验 SHA-256 并自动还原冲突脏写文件', restoredPaths: ['src/order.ts'], deletedPaths: ['test/order.test.ts'] }, timestamp: now() }
+        );
+
+        for (let i = 5; i < 16; i++) {
+          tasks[i].status = 'committed';
+          if (!transactions[i]) {
+            transactions.push({ txId: `tx-${i + 1}`, workerId: tasks[i].assignedWorkerId, taskId: tasks[i].taskId, snapshotVersion: 3, commitVersion: 4 + (i - 5), status: 'committed', readSet: [{ path: 'src/shared.ts', snapshotVersion: 3 }], writeSet: [{ path: `src/mod-${i + 1}.ts`, operation: 'modify', purpose: tasks[i].title }], tokensUsed: tasks[i].tokensUsed, startedAt: now(), endedAt: now() });
+          } else {
+            transactions[i].status = 'committed';
+            transactions[i].commitVersion = 4;
+          }
+        }
+        state.currentVersion = 14;
+        state = normalize(state);
+        render();
+        await sleep(900);
+
+        for (const idx of [1, 3, 4]) {
+          tasks[idx].status = 'committed';
+          tasks[idx].tokensUsed += 310;
+          transactions.push({ txId: `tx-rerun-${idx + 1}`, workerId: tasks[idx].assignedWorkerId, taskId: tasks[idx].taskId, snapshotVersion: 14, commitVersion: 15 + idx, status: 'committed', readSet: [{ path: idx === 1 ? 'desk/coffee.md' : 'src/auth.ts', snapshotVersion: 14 }], writeSet: [{ path: idx === 1 ? 'desk/cleanup.md' : 'src/order.ts', operation: 'modify', purpose: '基于最新快照重跑提交' }], tokensUsed: 310, startedAt: now(), endedAt: now() });
+        }
+        state.currentVersion = 17;
+        statusBanner = '16 并发模拟完成';
+        state = normalize(state);
+        render();
+      }
+
+      async function triggerSimulation() {
+        if (simulating) return;
+        simulating = true;
+        render();
+        try {
+          if (location.protocol === 'file:') {
+            await runLocalFallbackSimulation();
+            return;
+          }
+          const res = await fetch(`${API_BASE}/demo/simulate`, { method: 'POST' });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          statusBanner = '16 并发模拟完成';
+          await fetchState();
+        } catch {
+          await runLocalFallbackSimulation();
+        } finally {
+          simulating = false;
+          render();
+        }
+      }
+
+      async function triggerRerun(taskId) {
+        try {
+          const targetTask = state?.tasks?.find(t => t.taskId === taskId);
+          const bodyPayload = targetTask && typeof targetTask.attempt === 'number'
+            ? { expectedAttempt: targetTask.attempt }
+            : {};
+          const res = await fetch(`${API_BASE}/rerun/${encodeURIComponent(taskId)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify(bodyPayload),
+          });
+          if (res.status === 409) {
+            statusBanner = '任务已被新轮次接管，已刷新最新状态';
+            render();
+            await fetchState();
+            return;
+          }
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          statusBanner = `已重跑 ${taskId}`;
+          await fetchState();
+        } catch {}
+      }
+
+      appEl.addEventListener('click', (ev) => {
+        if (ev.target?.dataset?.action === 'close-settings-mask') {
+          settingsOpen = false;
+          render();
+          return;
+        }
+        const el = ev.target.closest('[data-action],[data-filter],[data-rerun]');
+        if (!el) return;
+        if (el.dataset.action === 'simulate') { void triggerSimulation(); return; }
+        if (el.dataset.action === 'refresh') { void fetchState(); return; }
+        if (el.dataset.action === 'open-settings') { void openSettings(); return; }
+        if (el.dataset.action === 'close-settings') { settingsOpen = false; render(); return; }
+        if (el.dataset.filter) { activeFilter = el.dataset.filter; render(); return; }
+        if (el.dataset.rerun) { void triggerRerun(el.dataset.rerun); }
+      });
+
+      appEl.addEventListener('change', (ev) => {
+        const el = ev.target;
+        if (!el || el.dataset.action !== 'pick-worker-model' || !el.value) return;
+        const sep = el.value.indexOf('::');
+        const provider = sep >= 0 ? el.value.slice(0, sep) : '';
+        const model = sep >= 0 ? el.value.slice(sep + 2) : el.value;
+        const form = appEl.querySelector('form[data-form="settings"]');
+        if (form) {
+          const mIn = form.querySelector('input[name="workerModel"]');
+          const pIn = form.querySelector('input[name="workerProvider"]');
+          if (mIn) mIn.value = model;
+          if (pIn && provider) pIn.value = provider;
+        }
+      });
+
+      appEl.addEventListener('submit', (ev) => {
+        if (ev.target?.dataset?.form !== 'settings') return;
+        ev.preventDefault();
+        void saveSettings(ev.target);
+      });
+
+      render();
+      void fetchState();
+      connectSse();
+    })();
+  </script>
+</body>
+</html>

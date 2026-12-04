@@ -1,0 +1,16 @@
+node_modules/
+lib/
+client/client.js
+.dsh-swarm/
+.acl-reports/
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
+docs/
+glm54-*/
+demo-safe-swarm.ts
+safe-swarm-demo.md
+safe-swarm-explanation.md
+simple-safe-swarm-demo.js

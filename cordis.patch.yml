@@ -1,0 +1,4 @@
+# dsh bundle patch: inserts dsh-safe-swarm into a profile's layer stack.
+- insert:
+    - id: dsh-safe-swarm
+      name: 'dsh-safe-swarm'
