@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   appendFileSync,
   existsSync,
@@ -25,8 +26,11 @@ import {
   detectCrossFileCallConflicts,
   detectExportBreakingChanges,
   extractFileContract,
+  isTypeScriptAstAvailable,
+  loadTypeScriptAstExtractor,
 } from '../src/mvcc/contract-checker.js';
 import { OccEngine, StaleTransactionError } from '../src/mvcc/occ-engine.js';
+import { WorktreeIsolationManager } from '../src/mvcc/worktree-isolation.js';
 
 describe('dsh-safe-swarm Core MVCC/OCC Engine', () => {
   it('Scenario A: "Buy Coffee vs Cleaner" — catches RW + Protected Artifact conflict, aborts ONLY Worker B while 18 concurrent workers stay untouched', () => {
@@ -863,5 +867,231 @@ export * from './types.js';
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
+  });
+
+  it('v0.2.1: WorktreeIsolationManager creates 2 concurrent detached worktrees, serializes Merge Queue, and cleans up cleanly', async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), 'dsh-safe-swarm-git-repo-'));
+    const nonGitDir = mkdtempSync(join(tmpdir(), 'dsh-safe-swarm-nongit-'));
+    const wtBaseDir = mkdtempSync(join(tmpdir(), 'dsh-safe-swarm-wt-base-'));
+    const mgr = new WorktreeIsolationManager({ baseDir: wtBaseDir });
+
+    try {
+      const git = (args: string[]) =>
+        execFileSync('git', args, { cwd: repoDir, windowsHide: true, encoding: 'utf8' });
+
+      git(['init']);
+      git(['config', 'user.email', 'test@dsh-safe-swarm.local']);
+      git(['config', 'user.name', 'SafeSwarm Test']);
+      mkdirSync(join(repoDir, 'src'), { recursive: true });
+      writeFileSync(join(repoDir, 'src/base.ts'), 'export const VERSION = 1;\n', 'utf8');
+      writeFileSync(join(repoDir, 'obsolete.txt'), 'remove me\n', 'utf8');
+      git(['add', '-A']);
+      git(['commit', '-m', 'initial commit']);
+
+      assert.equal(mgr.isGitRepo(repoDir), true);
+      assert.equal(mgr.isGitRepo(nonGitDir), false);
+
+      // Allocate 2 concurrent isolated worktrees
+      const [alloc1, alloc2] = await Promise.all([
+        mgr.allocateWorktree(repoDir, 'worker-1', 'att-01'),
+        mgr.allocateWorktree(repoDir, 'worker-2', 'att-02'),
+      ]);
+
+      assert.notEqual(alloc1.worktreeDir, alloc2.worktreeDir);
+      assert.equal(existsSync(alloc1.worktreeDir), true);
+      assert.equal(existsSync(alloc2.worktreeDir), true);
+      assert.equal(mgr.getActiveWorktreeCount(), 2);
+
+      // Worker 1 creates src/feature-a.ts & modifies src/base.ts
+      mkdirSync(join(alloc1.worktreeDir, 'src'), { recursive: true });
+      writeFileSync(
+        join(alloc1.worktreeDir, 'src/feature-a.ts'),
+        'export const featureA = true;\n',
+        'utf8'
+      );
+      writeFileSync(
+        join(alloc1.worktreeDir, 'src/base.ts'),
+        'export const VERSION = 2;\n',
+        'utf8'
+      );
+
+      // Worker 2 creates src/feature-b.ts & deletes obsolete.txt
+      mkdirSync(join(alloc2.worktreeDir, 'src'), { recursive: true });
+      writeFileSync(
+        join(alloc2.worktreeDir, 'src/feature-b.ts'),
+        'export const featureB = true;\n',
+        'utf8'
+      );
+      unlinkSync(join(alloc2.worktreeDir, 'obsolete.txt'));
+
+      const diff1 = await mgr.collectDiffAndChangedFiles(alloc1.worktreeDir);
+      assert.ok(diff1.created.includes('src/feature-a.ts'));
+      assert.ok(diff1.modified.includes('src/base.ts'));
+      assert.ok(diff1.diff.includes('VERSION = 2'));
+
+      const diff2 = await mgr.collectDiffAndChangedFiles(alloc2.worktreeDir);
+      assert.ok(diff2.created.includes('src/feature-b.ts'));
+      assert.ok(diff2.deleted.includes('obsolete.txt'));
+
+      // Verify strict serialization in the in-process Merge Queue
+      const timeline: string[] = [];
+      const [merge1, merge2] = await Promise.all([
+        mgr.enqueueMerge(repoDir, async () => {
+          timeline.push('start-1');
+          await new Promise((r) => setTimeout(r, 35));
+          const res = await mgr.mergeIntoWorkspaceUnlocked(
+            repoDir,
+            alloc1.worktreeDir,
+            diff1.changedFiles
+          );
+          timeline.push('end-1');
+          return res;
+        }),
+        mgr.enqueueMerge(repoDir, async () => {
+          timeline.push('start-2');
+          const res = await mgr.mergeIntoWorkspaceUnlocked(
+            repoDir,
+            alloc2.worktreeDir,
+            diff2.changedFiles
+          );
+          timeline.push('end-2');
+          return res;
+        }),
+      ]);
+
+      assert.deepEqual(
+        timeline,
+        ['start-1', 'end-1', 'start-2', 'end-2'],
+        'Merge Queue must strictly serialize concurrent merges'
+      );
+      assert.equal(merge1.ok, true);
+      assert.equal(merge2.ok, true);
+
+      // Verify main workspace received all merged changes cleanly
+      assert.equal(readFileSync(join(repoDir, 'src/feature-a.ts'), 'utf8'), 'export const featureA = true;\n');
+      assert.equal(readFileSync(join(repoDir, 'src/feature-b.ts'), 'utf8'), 'export const featureB = true;\n');
+      assert.equal(readFileSync(join(repoDir, 'src/base.ts'), 'utf8'), 'export const VERSION = 2;\n');
+      assert.equal(existsSync(join(repoDir, 'obsolete.txt')), false);
+
+      // Clean up both worktrees and verify removal
+      await Promise.all([
+        mgr.cleanupWorktree(repoDir, alloc1.worktreeDir),
+        mgr.cleanupWorktree(repoDir, alloc2.worktreeDir),
+      ]);
+      assert.equal(existsSync(alloc1.worktreeDir), false);
+      assert.equal(existsSync(alloc2.worktreeDir), false);
+      assert.equal(mgr.getActiveWorktreeCount(), 0);
+
+      const wtList = git(['worktree', 'list', '--porcelain']);
+      assert.equal(
+        wtList.split('\n').filter((l) => l.startsWith('worktree ')).length,
+        1,
+        'Only main worktree should remain after cleanup'
+      );
+    } finally {
+      await mgr.cleanupAll();
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(nonGitDir, { recursive: true, force: true });
+      rmSync(wtBaseDir, { recursive: true, force: true });
+    }
+  });
+
+  it('v0.2.1: Real TypeScript Compiler AST detects multi-line generic signature breaks and aliased cross-file calls', async () => {
+    const loaded = await loadTypeScriptAstExtractor();
+    assert.equal(loaded, true, 'TypeScript compiler should load cleanly in dev/test environment');
+    assert.equal(isTypeScriptAstAvailable(), true);
+
+    const oldPipeline = `
+export interface BatchResult<T extends Record<string, unknown>> {
+  items: Array<T>;
+  total: number;
+}
+
+export function transformBatch<
+  T extends Record<string, Array<number>>,
+  U = string,
+>(
+  input: ReadonlyArray<T>,
+  mapper: (item: T, idx: number) => U,
+  options: { strict?: boolean; tag?: U } = {},
+): BatchResult<Record<string, U>> {
+  return { items: [], total: input.length };
+}
+
+export const formatHeader = <K extends string>(
+  key: K,
+  value: number,
+): string => \`\${key}=\${value}\`;
+`;
+
+    // Breaking change: sync -> async AND added required 3rd param `context` (removed default) + changed return type
+    const newPipeline = `
+export interface BatchResult<T extends Record<string, unknown>> {
+  items: Array<T>;
+  total: number;
+  elapsedMs: number;
+}
+
+export async function transformBatch<
+  T extends Record<string, Array<number>>,
+  U = string,
+>(
+  input: ReadonlyArray<T>,
+  mapper: (item: T, idx: number) => U,
+  context: { traceId: string; strict?: boolean; tag?: U },
+): Promise<BatchResult<Record<string, U>>> {
+  return { items: [], total: input.length, elapsedMs: 1 };
+}
+
+export const formatHeader = <K extends string>(
+  key: K,
+  value: number,
+): string => \`\${key}=\${value}\`;
+`;
+
+    const oldContract = extractFileContract('src/pipeline.ts', oldPipeline);
+    const newContract = extractFileContract('src/pipeline.ts', newPipeline);
+
+    const oldFn = oldContract.exports.find((e) => e.name === 'transformBatch');
+    const newFn = newContract.exports.find((e) => e.name === 'transformBatch');
+    assert.ok(oldFn && newFn, 'AST extractor must parse multi-line generic functions');
+    assert.equal(oldFn.isAsync, false);
+    assert.equal(oldFn.requiredParamCount, 2);
+    assert.equal(oldFn.maxParamCount, 3);
+    assert.equal(newFn.isAsync, true);
+    assert.equal(newFn.requiredParamCount, 3);
+    assert.equal(newFn.maxParamCount, 3);
+
+    const arrowFn = oldContract.exports.find((e) => e.name === 'formatHeader');
+    assert.ok(arrowFn && arrowFn.requiredParamCount === 2, 'AST extractor must parse multi-line generic arrow functions');
+
+    const breaks = detectExportBreakingChanges(oldContract, newContract);
+    assert.ok(
+      breaks.some((b) => b.symbolName === 'transformBatch' && /Async modifier changed/i.test(b.reason)),
+      'Expected async breaking change on multi-line generic transformBatch'
+    );
+    assert.ok(
+      breaks.some((b) => b.symbolName === 'BatchResult'),
+      'Expected interface change on generic BatchResult'
+    );
+
+    // Cross-file call site break with aliased import `transformBatch as runBatch`
+    const callerSource = `
+import { transformBatch as runBatch } from './pipeline.js';
+
+export function runAll(rows: Array<Record<string, Array<number>>>) {
+  return runBatch(rows, (r) => String(r));
+}
+`;
+    const callerContract = extractFileContract('src/runner.ts', callerSource);
+    const crossConflicts = detectCrossFileCallConflicts(callerContract, newContract);
+    assert.ok(
+      crossConflicts.some(
+        (c) =>
+          c.symbolName === 'transformBatch' &&
+          c.reason.includes('requires at least 3')
+      ),
+      'AST extractor must detect aliased cross-file call passing 2 args to 3-arg multi-line generic function'
+    );
   });
 });

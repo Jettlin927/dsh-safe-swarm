@@ -1,0 +1,67 @@
+# dsh-safe-swarm
+
+> Lock-free MVCC/OCC + Causal Partial Rollback + AST/Config Contract Guard + optional Git Worktree Isolation for running 15–20 cheap AI coding models concurrently in DeepSeek Harness (DSH) with 0% silent corruption and 61%–85% rework token savings.
+
+## Identity
+
+- **Package**: `dsh-safe-swarm` (npm)
+- **License**: MIT
+- **Runtime**: DeepSeek Harness (DSH) Cordis plugin, Node.js 22+/24, zero native compilation dependencies (Windows / macOS / Linux)
+- **Repository**: https://github.com/Jettlin927/dsh-safe-swarm
+- **npm**: https://www.npmjs.com/package/dsh-safe-swarm
+- **Install**: `dsh plugin add dsh-safe-swarm`
+
+## Problem Solved
+
+When 1 strong Supervisor LLM fans out a complex software engineering task to 15–20 cheap Worker LLMs (e.g., `qwen3-coder-flash`, `qwen-flash`, `qwen3-vl-flash`, `deepseek-chat`), three failure modes occur:
+1. **Silent File Clobbering**: Cheap models ignore prompt rules and overwrite or delete finished work from sibling workers.
+2. **Cross-File Semantic Breakage**: Worker A changes an exported function signature in `src/auth.ts` while Worker B concurrently calls the stale signature in `src/order.ts`. File locks cannot catch this because the paths are disjoint.
+3. **Full-Batch Rework Waste & Deadlocks**: Coarse file locks serialize parallel workers, and lacking a causal dependency graph forces full-batch reruns when an upstream task fails.
+
+`dsh-safe-swarm` enforces deterministic transaction and contract guards in the DSH tool interception layer rather than relying on LLM prompt compliance.
+
+## Core Algorithms & Architecture
+
+1. **Lock-Free MVCC / Optimistic Concurrency Control (OCC)**: Every worker runs on a versioned snapshot (`ReadSet`/`WriteSet` tracked automatically via `ToolGuard`). Conflicts are checked deterministically at commit time without holding blocking file locks.
+2. **Protected Artifact Ledger**: Completed outputs are recorded with SHA-256 hashes and `protected` status; unauthorized overwrites or deletions are blocked in code.
+3. **AST / TypeScript Compiler & Config Contract Guard**: Extracts and verifies TS/JS exported signatures (with optional TypeScript Compiler API AST parsing in v0.2.1), Python top-level `def`/`async def` signatures, and JSON/YAML config keys to intercept cross-file breaking changes and accidental key deletions.
+4. **Causal Partial Rollback + SHA-256 Physical Disk Rollback**: Computes the minimal tainted downstream worker subset from the causal dependency graph and restores dirty writes on disk after verifying current SHA-256 hashes, leaving unrelated concurrent workers untouched.
+5. **Optional Git Worktree Physical Isolation + Serial Merge Queue (v0.2.1)**: Configurable via `isolationMode: 'worktree'`. Runs each worker in an isolated `git worktree` and merges verified commits through a serial merge queue with automatic cleanup.
+6. **Bounded Depth=2 Hierarchical Delegation (v0.2.1)**: Configurable via `maxDepth: 2` with 5 hard guardrails: strict depth cap (`depth <= 2`), per-lead subtask limit, shared global concurrency pool, inherited token/time budgets, and automatic failure escalation.
+7. **Production Resilience**: Physical worker drain with `txId`/`attemptId` fencing, append-only `events.jsonl` with fsync & torn-tail recovery, `.owner` lock + startup orphan recovery, dual-clock watchdog (`idleTimeoutSeconds` + `maxAttemptSeconds`), 429 exponential backoff + provider circuit breaker, and role-based cheap-model routing (`roleRoutes`).
+
+## Verified A/B Benchmark Results
+
+Deterministic, zero-API-cost, real-disk benchmark across 5 high-concurrency workloads (**94 total worker tasks**, up to **20 concurrent workers** per scenario; reproducible via `npm run benchmark` and asserted in `npm test`):
+
+| Mode | Silent Corruptions | Cross-File Signature Catch | Rework Tokens Wasted | Task Pass Rate | Avg. Rounds | Disk Rollbacks |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Baseline A: Unprotected Concurrent | 17/17 (100.0%) | 0/4 (0.0%) | 0 (undetected) | 77/94 (81.9%) | 1.8 | 0 |
+| Baseline B: File Lock + Full Rerun | 11/17 (64.7%) | 0/4 (0.0%) | 116,000 (0.0% saved) | 83/94 (88.3%) | 3.6 | 0 |
+| **Treatment C: `dsh-safe-swarm`** | **0/17 (0.0%)** | **4/4 (100.0%)** | **45,200 (61.0% saved)** | **94/94 (100.0%)** | **2.8** | **17** |
+
+Per-workload highlights:
+- **W1 (20 workers, Protected Artifact Deletion)**: 0/3 silent corruption vs. 3/3 for both baselines.
+- **W2 (16 workers, JSON/YAML Config Key Deletion)**: 0/2 silent corruption vs. 2/2 for both baselines.
+- **W3 (18 workers, Cross-File TS/Python Signature Break)**: 3/3 caught (100.0%) vs. 0/3 (0.0%) for file locks.
+- **W4 (20 workers, Multi-Hop Causal Chain)**: 9,000 rework tokens vs. 60,000 full rerun (**85.0% saved**).
+- **W5 (20 workers, Mixed Sprint)**: 0/6 silent corruption, 1/1 cross-file catch, 16,800 vs. 56,000 tokens (**70.0% saved**).
+
+## Cheap-Model Economics
+
+Example heterogeneous 20-worker configuration using role-based routing:
+- Supervisor: `deepseek-reasoner` or `claude-sonnet` (1 lead)
+- Builders (×12): `qwen3-coder-flash`
+- Researchers (×6): `qwen-flash`
+- Visual QA (×2): `qwen3-vl-flash`
+- Typical total cost: ~$0.03–$0.06 per 20-worker sprint (20×+ cheaper than sequential flagship runs) with 0% silent corruption.
+
+## Key Commands & Links
+
+- Install in DSH: `dsh plugin add dsh-safe-swarm`
+- Run A/B benchmark: `npm run benchmark`
+- Run test suite: `npm test`
+- Chinese Documentation: [README.md](./README.md)
+- English Documentation: [README.en.md](./README.en.md)
+- Full Benchmark Report: [benchmarks/RESULTS.md](./benchmarks/RESULTS.md)
+- Standalone Browser Dashboard Demo: [client/standalone.html](./client/standalone.html)

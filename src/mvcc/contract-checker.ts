@@ -1,4 +1,6 @@
+import { createRequire } from 'node:module';
 import { posix } from 'node:path';
+import type * as tsTypes from 'typescript';
 import { normalizePath, sha256 } from '../store/ledger.js';
 import type {
   ConfigKeyEntry,
@@ -9,6 +11,68 @@ import type {
   SymbolParam,
   SymbolSignature,
 } from '../types.js';
+
+type TsCompiler = typeof tsTypes;
+
+let tsCompilerAttempted = false;
+let cachedTsCompiler: TsCompiler | null = null;
+let dynamicTsLoadPromise: Promise<boolean> | null = null;
+
+function getTsCompiler(): TsCompiler | null {
+  if (!tsCompilerAttempted) {
+    tsCompilerAttempted = true;
+    try {
+      const req = createRequire(import.meta.url);
+      const loaded = req('typescript') as TsCompiler | { default?: TsCompiler };
+      const candidate =
+        loaded && typeof (loaded as TsCompiler).createSourceFile === 'function'
+          ? (loaded as TsCompiler)
+          : (loaded as { default?: TsCompiler })?.default;
+      if (candidate && typeof candidate.createSourceFile === 'function') {
+        cachedTsCompiler = candidate;
+      }
+    } catch {
+      cachedTsCompiler = null;
+    }
+  }
+  return cachedTsCompiler;
+}
+
+/**
+ * Optionally warm up the TypeScript compiler AST extractor via dynamic `import('typescript')`.
+ * Cached once; returns `false` cleanly if `typescript` is not installed in the runtime.
+ */
+export async function loadTypeScriptAstExtractor(): Promise<boolean> {
+  if (cachedTsCompiler) return true;
+  if (!dynamicTsLoadPromise) {
+    dynamicTsLoadPromise = import('typescript')
+      .then((mod) => {
+        const candidate =
+          typeof mod.createSourceFile === 'function'
+            ? (mod as unknown as TsCompiler)
+            : (mod as unknown as { default?: TsCompiler }).default;
+        if (candidate && typeof candidate.createSourceFile === 'function') {
+          cachedTsCompiler = candidate;
+          tsCompilerAttempted = true;
+          return true;
+        }
+        tsCompilerAttempted = true;
+        return false;
+      })
+      .catch(() => {
+        tsCompilerAttempted = true;
+        return false;
+      });
+  }
+  return dynamicTsLoadPromise;
+}
+
+/**
+ * Check whether the real TypeScript compiler AST extractor is currently available.
+ */
+export function isTypeScriptAstAvailable(): boolean {
+  return getTsCompiler() !== null;
+}
 
 export interface ExportBreakingChange {
   symbolName: string;
@@ -827,12 +891,436 @@ function extractYamlKeys(content: string): ConfigKeyEntry[] {
   return entries;
 }
 
+function collapseWs(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function resolveTsScriptKind(ts: TsCompiler, filePath: string): tsTypes.ScriptKind {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.tsx')) return ts.ScriptKind.TSX;
+  if (lower.endsWith('.jsx')) return ts.ScriptKind.JSX;
+  if (/\.(js|mjs|cjs)$/.test(lower)) return ts.ScriptKind.JS;
+  return ts.ScriptKind.TS;
+}
+
+function hasTsModifier(ts: TsCompiler, node: tsTypes.Node, kind: tsTypes.SyntaxKind): boolean {
+  if (!ts.canHaveModifiers(node)) return false;
+  const mods = ts.getModifiers(node);
+  return Boolean(mods?.some((m) => m.kind === kind));
+}
+
+function extractTsAstParams(
+  parameters: tsTypes.NodeArray<tsTypes.ParameterDeclaration>,
+  sf: tsTypes.SourceFile
+): {
+  params: SymbolParam[];
+  requiredParamCount: number;
+  maxParamCount: number;
+} {
+  const params: SymbolParam[] = [];
+  let requiredParamCount = 0;
+  let hasRest = false;
+
+  for (const p of parameters) {
+    const rest = Boolean(p.dotDotDotToken);
+    if (rest) hasRest = true;
+    const optional = Boolean(p.questionToken);
+    const hasDefault = Boolean(p.initializer);
+    const name = collapseWs(p.name.getText(sf));
+    const type = p.type ? collapseWs(p.type.getText(sf)) : undefined;
+
+    params.push({ name, type, optional, hasDefault, rest });
+    if (!optional && !hasDefault && !rest) {
+      requiredParamCount++;
+    }
+  }
+
+  return {
+    params,
+    requiredParamCount,
+    maxParamCount: hasRest ? Number.POSITIVE_INFINITY : params.length,
+  };
+}
+
+function formatTsTypeParams(
+  typeParams: tsTypes.NodeArray<tsTypes.TypeParameterDeclaration> | undefined,
+  sf: tsTypes.SourceFile
+): string {
+  if (!typeParams || typeParams.length === 0) return '';
+  return `<${typeParams.map((tp) => collapseWs(tp.getText(sf))).join(', ')}>`;
+}
+
+/**
+ * Exact TypeScript Compiler API AST extractor for TS/JS files.
+ * Handles multi-line signatures, nested generic constraints, arrow functions, classes,
+ * interfaces, type aliases, named export lists, re-exports, and accurate call sites.
+ */
+function extractTsJsContractWithAst(
+  ts: TsCompiler,
+  normPath: string,
+  language: ContractLanguage,
+  contentHash: string,
+  content: string
+): FileContract {
+  const sf = ts.createSourceFile(
+    normPath,
+    content,
+    ts.ScriptTarget.Latest,
+    true,
+    resolveTsScriptKind(ts, normPath)
+  );
+
+  const exports: SymbolSignature[] = [];
+  const seenExports = new Set<string>();
+  const localFns = new Map<string, Omit<SymbolSignature, 'name' | 'exported'>>();
+  const imports: Record<string, string[]> = {};
+  const localAliasToImported = new Map<string, { specifier: string; importedName: string }>();
+  const namespaceAliases = new Map<string, string>();
+
+  for (const stmt of sf.statements) {
+    // 1. Imports
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const specifier = stmt.moduleSpecifier.text.trim();
+      if (!imports[specifier]) imports[specifier] = [];
+      const clause = stmt.importClause;
+      if (clause) {
+        if (clause.name) {
+          const local = clause.name.text;
+          imports[specifier].push('default');
+          localAliasToImported.set(local, { specifier, importedName: 'default' });
+        }
+        const bindings = clause.namedBindings;
+        if (bindings) {
+          if (ts.isNamespaceImport(bindings)) {
+            namespaceAliases.set(bindings.name.text, specifier);
+            imports[specifier].push('*');
+          } else if (ts.isNamedImports(bindings)) {
+            for (const el of bindings.elements) {
+              const importedName = el.propertyName ? el.propertyName.text : el.name.text;
+              const localName = el.name.text;
+              imports[specifier].push(importedName);
+              localAliasToImported.set(localName, { specifier, importedName });
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    const isExported = hasTsModifier(ts, stmt, ts.SyntaxKind.ExportKeyword);
+    const isDefault = hasTsModifier(ts, stmt, ts.SyntaxKind.DefaultKeyword);
+
+    // 2. Function declarations (exported or local for `export { fn }`)
+    if (ts.isFunctionDeclaration(stmt)) {
+      const isAsync = hasTsModifier(ts, stmt, ts.SyntaxKind.AsyncKeyword);
+      const { params, requiredParamCount, maxParamCount } = extractTsAstParams(stmt.parameters, sf);
+      const returnType = stmt.type ? collapseWs(stmt.type.getText(sf)) : undefined;
+      const typeParams = formatTsTypeParams(stmt.typeParameters, sf);
+      const kind: SymbolKind = isAsync ? 'async_function' : 'function';
+      const fnName = stmt.name?.text;
+
+      if (isExported) {
+        const exportName = fnName ?? (isDefault ? 'default' : undefined);
+        if (exportName && !seenExports.has(exportName)) {
+          seenExports.add(exportName);
+          const signature =
+            !fnName && isDefault
+              ? `default ${isAsync ? 'async ' : ''}function${typeParams}(${formatParams(params)})${returnType ? `: ${returnType}` : ''}`
+              : `${isAsync ? 'async ' : ''}function ${exportName}${typeParams}(${formatParams(params)})${returnType ? `: ${returnType}` : ''}`;
+          exports.push({
+            name: exportName,
+            kind,
+            isAsync,
+            exported: true,
+            params,
+            requiredParamCount,
+            maxParamCount,
+            returnType,
+            signature,
+          });
+        }
+      } else if (fnName) {
+        localFns.set(fnName, {
+          kind,
+          isAsync,
+          params,
+          requiredParamCount,
+          maxParamCount,
+          returnType,
+          signature: `${isAsync ? 'async ' : ''}function ${fnName}${typeParams}(${formatParams(params)})${returnType ? `: ${returnType}` : ''}`,
+        });
+      }
+      continue;
+    }
+
+    // 3. Variable statements (exported arrow/function expressions or const/let/var, plus local arrow fns)
+    if (ts.isVariableStatement(stmt)) {
+      const flags = stmt.declarationList.flags;
+      const varKind: SymbolKind =
+        (flags & ts.NodeFlags.Const) !== 0
+          ? 'const'
+          : (flags & ts.NodeFlags.Let) !== 0
+            ? 'let'
+            : 'var';
+
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name)) continue;
+        const name = decl.name.text;
+        const init = decl.initializer;
+
+        if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+          const isAsync = hasTsModifier(ts, init, ts.SyntaxKind.AsyncKeyword);
+          const { params, requiredParamCount, maxParamCount } = extractTsAstParams(init.parameters, sf);
+          const returnType = init.type ? collapseWs(init.type.getText(sf)) : undefined;
+          const typeParams = formatTsTypeParams(init.typeParameters, sf);
+          const kind: SymbolKind = isAsync ? 'async_function' : 'function';
+          const sigBody = `${isAsync ? 'async ' : ''}${typeParams}(${formatParams(params)})${returnType ? `: ${returnType}` : ''} =>`;
+
+          if (isExported) {
+            if (!seenExports.has(name)) {
+              seenExports.add(name);
+              exports.push({
+                name,
+                kind,
+                isAsync,
+                exported: true,
+                params,
+                requiredParamCount,
+                maxParamCount,
+                returnType,
+                signature: `${name}: ${sigBody}`,
+              });
+            }
+          } else {
+            localFns.set(name, {
+              kind,
+              isAsync,
+              params,
+              requiredParamCount,
+              maxParamCount,
+              returnType,
+              signature: `${name}: ${sigBody}`,
+            });
+          }
+        } else if (isExported && !seenExports.has(name)) {
+          seenExports.add(name);
+          exports.push({
+            name,
+            kind: varKind,
+            isAsync: false,
+            exported: true,
+            params: [],
+            requiredParamCount: 0,
+            maxParamCount: 0,
+            signature: `${varKind} ${name}`,
+          });
+        }
+      }
+      continue;
+    }
+
+    // 4. Exported interface
+    if (ts.isInterfaceDeclaration(stmt) && isExported) {
+      const name = stmt.name.text;
+      if (!seenExports.has(name)) {
+        seenExports.add(name);
+        const typeParams = formatTsTypeParams(stmt.typeParameters, sf);
+        const body = stmt.members.map((mem) => collapseWs(mem.getText(sf))).join(' ');
+        exports.push({
+          name,
+          kind: 'interface',
+          isAsync: false,
+          exported: true,
+          params: [],
+          requiredParamCount: 0,
+          maxParamCount: 0,
+          signature: `interface ${name}${typeParams} { ${body} }`,
+        });
+      }
+      continue;
+    }
+
+    // 5. Exported type alias
+    if (ts.isTypeAliasDeclaration(stmt) && isExported) {
+      const name = stmt.name.text;
+      if (!seenExports.has(name)) {
+        seenExports.add(name);
+        const typeParams = formatTsTypeParams(stmt.typeParameters, sf);
+        const rhs = collapseWs(stmt.type.getText(sf));
+        exports.push({
+          name,
+          kind: 'type',
+          isAsync: false,
+          exported: true,
+          params: [],
+          requiredParamCount: 0,
+          maxParamCount: 0,
+          signature: `type ${name}${typeParams} = ${rhs}`,
+        });
+      }
+      continue;
+    }
+
+    // 6. Exported class
+    if (ts.isClassDeclaration(stmt) && isExported) {
+      const className = stmt.name?.text;
+      const exportName = className ?? (isDefault ? 'default' : undefined);
+      if (exportName && !seenExports.has(exportName)) {
+        seenExports.add(exportName);
+        exports.push({
+          name: exportName,
+          kind: 'class',
+          isAsync: false,
+          exported: true,
+          params: [],
+          requiredParamCount: 0,
+          maxParamCount: 0,
+          signature: !className && isDefault ? 'default class' : `class ${exportName}`,
+        });
+      }
+      continue;
+    }
+
+    // 7. Named export lists & re-exports: `export { a, b as c } [from './mod']` & `export * [as ns] from './mod'`
+    if (ts.isExportDeclaration(stmt)) {
+      const fromSpec =
+        stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)
+          ? stmt.moduleSpecifier.text.trim()
+          : undefined;
+      const clause = stmt.exportClause;
+      if (!clause && fromSpec) {
+        const key = `*:${fromSpec}`;
+        if (!seenExports.has(key)) {
+          seenExports.add(key);
+          exports.push({
+            name: key,
+            kind: 'const',
+            isAsync: false,
+            exported: true,
+            params: [],
+            requiredParamCount: 0,
+            maxParamCount: 0,
+            signature: `export * from '${fromSpec}'`,
+          });
+        }
+      } else if (clause && ts.isNamespaceExport(clause) && fromSpec) {
+        const nsName = clause.name.text;
+        if (!seenExports.has(nsName)) {
+          seenExports.add(nsName);
+          exports.push({
+            name: nsName,
+            kind: 'const',
+            isAsync: false,
+            exported: true,
+            params: [],
+            requiredParamCount: 0,
+            maxParamCount: 0,
+            signature: `export * as ${nsName} from '${fromSpec}'`,
+          });
+        }
+      } else if (clause && ts.isNamedExports(clause)) {
+        for (const el of clause.elements) {
+          const localName = el.propertyName ? el.propertyName.text : el.name.text;
+          const exportedName = el.name.text;
+          if (seenExports.has(exportedName)) continue;
+          seenExports.add(exportedName);
+
+          const localSig = !fromSpec ? localFns.get(localName) : undefined;
+          if (localSig) {
+            exports.push({
+              ...localSig,
+              name: exportedName,
+              exported: true,
+              signature: localSig.signature
+                .replace(`function ${localName}(`, `function ${exportedName}(`)
+                .replace(new RegExp(`^${localName}:`), `${exportedName}:`),
+            });
+          } else {
+            exports.push({
+              name: exportedName,
+              kind: 'const',
+              isAsync: false,
+              exported: true,
+              params: [],
+              requiredParamCount: 0,
+              maxParamCount: 0,
+              signature: fromSpec
+                ? `re-export ${exportedName} from '${fromSpec}'`
+                : `export ${exportedName}`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // 8. Call sites via full AST traversal
+  const callSites: SymbolCallSite[] = [];
+  if (localAliasToImported.size > 0 || namespaceAliases.size > 0) {
+    const isAwaitedCall = (node: tsTypes.Node): boolean => {
+      let curr: tsTypes.Node | undefined = node.parent;
+      while (curr && ts.isParenthesizedExpression(curr)) {
+        curr = curr.parent;
+      }
+      return Boolean(curr && ts.isAwaitExpression(curr));
+    };
+
+    const visit = (node: tsTypes.Node): void => {
+      if (ts.isCallExpression(node)) {
+        let calleeName: string | undefined;
+        if (ts.isIdentifier(node.expression)) {
+          const aliasInfo = localAliasToImported.get(node.expression.text);
+          if (aliasInfo) {
+            calleeName = aliasInfo.importedName;
+          }
+        } else if (
+          ts.isPropertyAccessExpression(node.expression) &&
+          ts.isIdentifier(node.expression.expression) &&
+          namespaceAliases.has(node.expression.expression.text)
+        ) {
+          calleeName = node.expression.name.text;
+        }
+
+        if (calleeName) {
+          const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+          callSites.push({
+            callee: calleeName,
+            argCount: node.arguments.length,
+            awaited: isAwaitedCall(node),
+            line: pos.line + 1,
+          });
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+
+  return {
+    path: normPath,
+    language,
+    contentHash,
+    exports,
+    configKeys: [],
+    imports,
+    callSites,
+  };
+}
+
 export function extractFileContract(filePath: string, content: string): FileContract {
   const normPath = normalizePath(filePath);
   const language = detectLanguage(normPath);
   const contentHash = sha256(content);
 
   if (language === 'ts' || language === 'js') {
+    const ts = getTsCompiler();
+    if (ts) {
+      try {
+        return extractTsJsContractWithAst(ts, normPath, language, contentHash, content);
+      } catch {
+        // Fall back seamlessly to comment-safe regex extractor
+      }
+    }
     const clean = stripJsComments(content);
     const exports = extractTsJsExports(clean);
     const { imports, localAliasToImported, namespaceAliases } = extractTsJsImports(clean);

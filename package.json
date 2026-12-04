@@ -1,7 +1,7 @@
 {
   "name": "dsh-safe-swarm",
-  "description": "Lock-free MVCC/OCC + Causal Partial Rollback + AST/Config Contract Verification plugin for high-concurrency 15-20 worker swarms in DeepSeek Harness.",
-  "version": "0.2.0",
+  "description": "Lock-free MVCC/OCC + Causal Partial Rollback + Git Worktree Isolation + Depth=2 Hierarchical Delegation + TypeScript AST Contract Verification for high-concurrency multi-agent swarms in DeepSeek Harness.",
+  "version": "0.2.1",
   "type": "module",
   "main": "lib/src/index.js",
   "types": "lib/src/index.d.ts",
@@ -24,8 +24,18 @@
     "multi-agent",
     "agent-swarm",
     "swarm",
+    "ai-agents",
+    "llm-orchestration",
     "mvcc",
     "occ",
+    "causal-rollback",
+    "git-worktree",
+    "worktree-isolation",
+    "merge-queue",
+    "hierarchical-delegation",
+    "typescript-ast",
+    "ast-contract",
+    "concurrency",
     "cordis"
   ],
   "scripts": {
@@ -81,6 +91,8 @@
     "assets",
     "cordis.patch.yml",
     "README.md",
+    "README.en.md",
+    "llms.txt",
     "LICENSE"
   ]
 }

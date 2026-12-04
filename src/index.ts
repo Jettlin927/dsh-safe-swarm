@@ -87,6 +87,8 @@ export const Config: z<Partial<SafeSwarmPluginConfig>, SafeSwarmPluginConfig> = 
   storageDir: z.string().default(getDefaultStorageDir()).description('MVCC 快照与配置持久化目录（默认 ~/.dsh/dsh-safe-swarm）'),
   enableStrictContractCheck: z.boolean().default(true).description('开启跨文件 AST 导出签名与配置 Key 契约校验'),
   enableDiskRollback: z.boolean().default(true).description('开启 OCC 冲突与因果回滚时的安全物理磁盘还原'),
+  isolationMode: z.union(['mvcc', 'worktree']).default('mvcc').description('物理隔离模式：mvcc（共享工作区+OCC）或 worktree（独立 Git Worktree + 串行合并队列）'),
+  maxDepth: z.number().min(1).max(2).step(1).default(1).description('层级委派最大深度（1=扁平蜂群，2=小队长受控委派叶子 Worker）'),
   maxAttemptSeconds: z.number().min(5).max(3600).step(1).default(300).description('硬超时看门狗：单次 Worker 尝试最大运行秒数'),
   idleTimeoutSeconds: z.number().min(5).max(1800).step(1).default(90).description('静默看门狗：Worker 无流式输出/工具活动超时秒数'),
   spawnStaggerMs: z.number().min(0).max(10000).step(50).default(300).description('同波次并发启动错峰间隔（毫秒）'),
@@ -236,6 +238,8 @@ export function createSafeSwarmRuntime(
     storageDir,
     enableStrictContractCheck: merged.enableStrictContractCheck ?? true,
     enableDiskRollback: merged.enableDiskRollback ?? true,
+    isolationMode: merged.isolationMode === 'worktree' ? 'worktree' : 'mvcc',
+    maxDepth: Math.max(1, Math.min(2, Math.floor(merged.maxDepth ?? 1))),
     maxAttemptSeconds: merged.maxAttemptSeconds ?? 300,
     idleTimeoutSeconds: merged.idleTimeoutSeconds ?? 90,
     spawnStaggerMs: merged.spawnStaggerMs ?? 300,
@@ -318,6 +322,12 @@ export function createSafeSwarmRuntime(
     }
     if (typeof patch.enableDiskRollback === 'boolean') {
       liveConfig.enableDiskRollback = patch.enableDiskRollback;
+    }
+    if (patch.isolationMode === 'mvcc' || patch.isolationMode === 'worktree') {
+      liveConfig.isolationMode = patch.isolationMode;
+    }
+    if (typeof patch.maxDepth === 'number' && Number.isFinite(patch.maxDepth)) {
+      liveConfig.maxDepth = Math.max(1, Math.min(2, Math.floor(patch.maxDepth)));
     }
     if (typeof patch.maxAttemptSeconds === 'number' && Number.isFinite(patch.maxAttemptSeconds)) {
       liveConfig.maxAttemptSeconds = Math.max(5, Math.min(3600, Math.floor(patch.maxAttemptSeconds)));
@@ -462,6 +472,8 @@ export function apply(ctx: DshContext, config: Partial<SafeSwarmPluginConfig> = 
 export * from './types.js';
 export * from './store/ledger.js';
 export * from './mvcc/occ-engine.js';
+export * from './mvcc/contract-checker.js';
+export * from './mvcc/worktree-isolation.js';
 export * from './dsh/dsh-types.js';
 export * from './dsh/tool-guard.js';
 export * from './dsh/scheduler.js';

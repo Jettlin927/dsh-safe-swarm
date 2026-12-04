@@ -224,6 +224,8 @@ interface EditableConfig {
   maxAttemptSeconds: number;
   idleTimeoutSeconds: number;
   spawnStaggerMs: number;
+  isolationMode: 'mvcc' | 'worktree';
+  maxDepth: 1 | 2;
 }
 
 interface AvailableModelOption {
@@ -582,6 +584,8 @@ function normalizeConfig(raw: unknown): EditableConfig {
     maxAttemptSeconds: Math.max(10, Number(r.maxAttemptSeconds ?? 300) || 300),
     idleTimeoutSeconds: Math.max(5, Number(r.idleTimeoutSeconds ?? 90) || 90),
     spawnStaggerMs: Number.isFinite(stagger) && stagger >= 0 ? stagger : 300,
+    isolationMode: r.isolationMode === 'worktree' ? 'worktree' : 'mvcc',
+    maxDepth: Number(r.maxDepth) === 2 ? 2 : 1,
   };
 }
 
@@ -1339,6 +1343,20 @@ export function mountSafeSwarmDashboard(
                     <div class="ss-field">
                       <label class="ss-label">并发错峰间隔 (ms)</label>
                       <input class="ss-input" type="number" name="spawnStaggerMs" min="0" max="10000" step="50" value="${escapeHtml(configDraft.spawnStaggerMs)}" />
+                    </div>
+                    <div class="ss-field">
+                      <label class="ss-label">隔离模式</label>
+                      <select class="ss-select" name="isolationMode">
+                        <option value="mvcc" ${configDraft.isolationMode !== 'worktree' ? 'selected' : ''}>无锁 MVCC（默认）</option>
+                        <option value="worktree" ${configDraft.isolationMode === 'worktree' ? 'selected' : ''}>Git Worktree 物理隔离</option>
+                      </select>
+                    </div>
+                    <div class="ss-field">
+                      <label class="ss-label">最大委派深度</label>
+                      <select class="ss-select" name="maxDepth">
+                        <option value="1" ${configDraft.maxDepth !== 2 ? 'selected' : ''}>1 · 单层并发（默认）</option>
+                        <option value="2" ${configDraft.maxDepth === 2 ? 'selected' : ''}>2 · 两层组长派活</option>
+                      </select>
                     </div>
                   </div>
 
@@ -2161,6 +2179,8 @@ export function mountSafeSwarmDashboard(
       maxAttemptSeconds: Math.max(10, Math.min(3600, Number(fd.get('maxAttemptSeconds') ?? 300) || 300)),
       idleTimeoutSeconds: Math.max(5, Math.min(1800, Number(fd.get('idleTimeoutSeconds') ?? 90) || 90)),
       spawnStaggerMs: Number.isFinite(staggerRaw) ? Math.max(0, Math.min(10000, staggerRaw)) : 300,
+      isolationMode: String(fd.get('isolationMode') ?? 'mvcc') === 'worktree' ? 'worktree' : 'mvcc',
+      maxDepth: Number(fd.get('maxDepth') ?? 1) === 2 ? 2 : 1,
     };
     configDraft = payload;
     render();

@@ -53,6 +53,14 @@ export interface TaskNode {
   maxAttempts: number;
   turnsUsed: number;
   tokensUsed: number;
+  /** Hierarchical delegation depth (1 = direct supervisor worker, 2 = squad-lead delegated leaf) */
+  depth?: number;
+  /** Parent task ID when delegated by a depth=1 squad-lead worker */
+  parentTaskId?: string;
+  /** Immutable root run goal propagated to delegated child tasks to prevent intent drift */
+  rootGoal?: string;
+  /** Optional per-task sliced token budget ceiling (bounded by parent remaining budget) */
+  maxTokensBudget?: number;
   resultSummary?: string;
   errorMessage?: string;
   createdAt: number;
@@ -365,6 +373,8 @@ export interface RoleRouteConfig extends ModelRouteSpec {
   fallbacks?: ModelRouteSpec[];
 }
 
+export type IsolationMode = 'mvcc' | 'worktree';
+
 export interface SafeSwarmConfig {
   supervisorModel: string;
   workerModel: string;
@@ -375,6 +385,10 @@ export interface SafeSwarmConfig {
   storageDir: string;
   enableStrictContractCheck: boolean;
   enableDiskRollback?: boolean;
+  /** Physical workspace isolation mode: 'mvcc' (default shared workspace + OCC) or 'worktree' (git worktree + serial merge queue) */
+  isolationMode?: IsolationMode;
+  /** Maximum hierarchical delegation depth (clamped to 1..2, default 1) */
+  maxDepth?: number;
   maxAttemptSeconds?: number;
   idleTimeoutSeconds?: number;
   spawnStaggerMs?: number;

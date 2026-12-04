@@ -19,11 +19,15 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { StaleTransactionError, type OccEngine } from '../mvcc/occ-engine.js';
+import { WorktreeIsolationManager } from '../mvcc/worktree-isolation.js';
 import { StaleAttemptError, type SwarmLedger } from '../store/ledger.js';
 import type {
   CommitResult,
   ConflictReport,
+  IsolationMode,
   ModelRouteSpec,
   RoleRouteConfig,
   RunRecord,
@@ -69,6 +73,8 @@ export interface SchedulerOptions {
   maxWorkerTurns?: number;
   maxWorkerTokens?: number;
   enableDiskRollback?: boolean;
+  isolationMode?: IsolationMode;
+  maxDepth?: number;
   maxAttemptSeconds?: number;
   idleTimeoutSeconds?: number;
   spawnStaggerMs?: number;
@@ -110,6 +116,12 @@ interface ActiveWorkerHandle {
   attemptId: string;
   sessionId: string;
   cwd: string;
+  worktreeDir?: string;
+  baseRepoCwd?: string;
+  depth: number;
+  parentTaskId?: string;
+  rootGoal?: string;
+  maxTokensBudget: number;
   abortController: AbortController;
   activation?: DshSubagentActivation;
   agent?: DshAgentInstance;
@@ -375,6 +387,10 @@ export class WorkerPoolScheduler {
   private readonly pendingNotifications = new Map<string, string[]>(); // runId -> buffered lines
   private readonly notifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly abortingRuns = new Set<string>();
+  private readonly yieldedSlotTaskIds = new Set<string>();
+  private readonly delegatedBudgetByParent = new Map<string, number>();
+  private readonly pendingWorktreeOps = new Map<string, number>();
+  private readonly worktreeManager = new WorktreeIsolationManager();
   private readonly disposers: Disposer[] = [];
 
   private maxConcurrency: number;
@@ -382,6 +398,8 @@ export class WorkerPoolScheduler {
   private maxWorkerTurns: number;
   private maxWorkerTokens: number;
   private enableDiskRollback: boolean;
+  private isolationMode: IsolationMode;
+  private maxDepth: number;
   private maxAttemptSeconds: number;
   private idleTimeoutSeconds: number;
   private spawnStaggerMs: number;
@@ -408,6 +426,8 @@ export class WorkerPoolScheduler {
     this.maxWorkerTurns = config?.maxWorkerTurns ?? 12;
     this.maxWorkerTokens = config?.maxWorkerTokens ?? 32_000;
     this.enableDiskRollback = config?.enableDiskRollback ?? true;
+    this.isolationMode = config?.isolationMode === 'worktree' ? 'worktree' : 'mvcc';
+    this.maxDepth = Math.max(1, Math.min(2, Math.floor(config?.maxDepth ?? 1)));
     this.maxAttemptSeconds = config?.maxAttemptSeconds ?? 300;
     this.idleTimeoutSeconds = config?.idleTimeoutSeconds ?? 90;
     this.spawnStaggerMs = config?.spawnStaggerMs ?? 0;
@@ -600,6 +620,10 @@ export class WorkerPoolScheduler {
     this.sessionToTask.clear();
     this.conflictContexts.clear();
     this.providerCircuits.clear();
+    this.yieldedSlotTaskIds.clear();
+    this.delegatedBudgetByParent.clear();
+    this.pendingWorktreeOps.clear();
+    void this.worktreeManager.cleanupAll();
 
     for (const d of this.disposers.splice(0)) {
       try {
@@ -616,6 +640,88 @@ export class WorkerPoolScheduler {
 
   getActiveWorkerCount(): number {
     return this.activeWorkers.size;
+  }
+
+  /**
+   * Number of concurrency slots currently occupied (excluding depth=1 parents that
+   * yielded their slot while waiting in `swarm_wait`).
+   */
+  getOccupiedSlotCount(): number {
+    let count = 0;
+    for (const taskId of this.activeWorkers.keys()) {
+      if (!this.yieldedSlotTaskIds.has(taskId)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  getMaxDepth(): number {
+    return this.maxDepth;
+  }
+
+  getIsolationMode(): IsolationMode {
+    return this.isolationMode;
+  }
+
+  getWorktreeManager(): WorktreeIsolationManager {
+    return this.worktreeManager;
+  }
+
+  /**
+   * Depth=2 Guardrail #4: Temporarily yield a waiting parent worker's concurrency slot
+   * while blocked in `swarm_wait`, preventing pool starvation deadlocks across depths.
+   */
+  yieldWorkerSlot(taskId: string): () => void {
+    const handle = this.activeWorkers.get(taskId);
+    if (!handle || handle.settled || handle.draining) {
+      return () => undefined;
+    }
+    if (this.yieldedSlotTaskIds.has(taskId)) {
+      return () => undefined;
+    }
+    this.yieldedSlotTaskIds.add(taskId);
+    this.pump(handle.runId);
+    let restored = false;
+    return () => {
+      if (restored) return;
+      restored = true;
+      this.yieldedSlotTaskIds.delete(taskId);
+    };
+  }
+
+  /**
+   * Depth=2 Guardrail #2: Hierarchical token budget slicing.
+   * Ensures a depth=1 squad-lead retains >= 15% of its token budget as reserve, and
+   * bounds each delegated child's `maxTokensBudget` to a slice of the parent's remaining budget.
+   */
+  computeDelegatedChildBudget(parentTaskId: string, childCount: number, runId?: string): number {
+    const handle = this.activeWorkers.get(parentTaskId);
+    const parentTask = this.ledger.getTask(parentTaskId, runId ?? handle?.runId);
+    const parentBudget =
+      handle?.maxTokensBudget ?? parentTask?.maxTokensBudget ?? this.maxWorkerTokens;
+    const parentUsed = handle?.tokensUsed ?? parentTask?.tokensUsed ?? 0;
+    const reserve = Math.ceil(parentBudget * 0.15);
+    const key = `${handle?.runId ?? parentTask?.runId ?? ''}::${parentTaskId}`;
+    const alreadyAllocated = this.delegatedBudgetByParent.get(key) ?? 0;
+    const remainingForChildren = parentBudget - parentUsed - reserve - alreadyAllocated;
+
+    if (remainingForChildren <= 0) {
+      throw new Error(
+        `Insufficient parent token budget for '${parentTaskId}' to delegate (used=${parentUsed}/${parentBudget}, 15% reserve=${reserve}, allocated=${alreadyAllocated}).`
+      );
+    }
+
+    const safeCount = Math.max(1, Math.floor(childCount));
+    const perChild = Math.min(this.maxWorkerTokens, Math.floor(remainingForChildren / safeCount));
+    if (perChild <= 0) {
+      throw new Error(
+        `Parent '${parentTaskId}' remaining delegatable budget (${remainingForChildren}) is too small for ${safeCount} child tasks.`
+      );
+    }
+
+    this.delegatedBudgetByParent.set(key, alreadyAllocated + perChild * safeCount);
+    return perChild;
   }
 
   getActiveHandle(taskId: string): ActiveWorkerHandle | undefined {
@@ -641,6 +747,12 @@ export class WorkerPoolScheduler {
     }
     if (typeof patch.enableDiskRollback === 'boolean') {
       this.enableDiskRollback = patch.enableDiskRollback;
+    }
+    if (patch.isolationMode === 'mvcc' || patch.isolationMode === 'worktree') {
+      this.isolationMode = patch.isolationMode;
+    }
+    if (typeof patch.maxDepth === 'number' && Number.isFinite(patch.maxDepth)) {
+      this.maxDepth = Math.max(1, Math.min(2, Math.floor(patch.maxDepth)));
     }
     if (typeof patch.maxAttemptSeconds === 'number' && patch.maxAttemptSeconds >= 5) {
       this.maxAttemptSeconds = Math.min(3600, Math.floor(patch.maxAttemptSeconds));
@@ -805,7 +917,16 @@ export class WorkerPoolScheduler {
       }
     }
 
-    this.runOptions.set(runId, { ...options, cwd: resolvedCwd, sandboxCeiling });
+    const existingOpts = this.runOptions.get(runId);
+    this.runOptions.set(runId, {
+      ...existingOpts,
+      ...options,
+      supervisorAgent: options.supervisorAgent ?? existingOpts?.supervisorAgent,
+      workerRoute: options.workerRoute ?? existingOpts?.workerRoute,
+      fallbackRoute: options.fallbackRoute ?? existingOpts?.fallbackRoute,
+      cwd: resolvedCwd ?? existingOpts?.cwd,
+      sandboxCeiling: sandboxCeiling ?? existingOpts?.sandboxCeiling,
+    });
     if (options.maxConcurrency && options.maxConcurrency > 0) {
       this.maxConcurrency = options.maxConcurrency;
     }
@@ -865,11 +986,12 @@ export class WorkerPoolScheduler {
       task.tokensUsed = handle.tokensUsed;
     }
 
-    if (handle.turnsUsed > this.maxWorkerTurns || handle.tokensUsed > this.maxWorkerTokens) {
+    const tokenBudget = handle.maxTokensBudget;
+    if (handle.turnsUsed > this.maxWorkerTurns || handle.tokensUsed > tokenBudget) {
       const reason =
         handle.turnsUsed > this.maxWorkerTurns
           ? `Loop circuit breaker tripped (${handle.turnsUsed}/${this.maxWorkerTurns} turns)`
-          : `Token circuit breaker tripped (${handle.tokensUsed}/${this.maxWorkerTokens} tokens)`;
+          : `Token circuit breaker tripped (${handle.tokensUsed}/${tokenBudget} tokens)`;
       this.escalateWorker(handle, reason);
       return true;
     }
@@ -1180,7 +1302,7 @@ export class WorkerPoolScheduler {
     let launchIndex = 0;
 
     for (const task of readyTasks) {
-      if (this.activeWorkers.size >= this.maxConcurrency) {
+      if (this.getOccupiedSlotCount() >= this.maxConcurrency) {
         break;
       }
       if (this.activeWorkers.has(task.taskId)) {
@@ -1210,6 +1332,13 @@ export class WorkerPoolScheduler {
     const tx = this.occ.beginTransaction(workerId, task.taskId, snapshotVersion, runId, attemptId);
     const cwd = opts.cwd ?? this.defaultCwd;
     const now = Date.now();
+    const run = this.ledger.getRun(runId);
+    const depth = Math.max(1, Math.min(2, Math.floor(task.depth ?? 1)));
+    const rootGoal = task.rootGoal ?? run?.goal;
+    const maxTokensBudget =
+      typeof task.maxTokensBudget === 'number' && task.maxTokensBudget > 0
+        ? Math.min(this.maxWorkerTokens, Math.floor(task.maxTokensBudget))
+        : this.maxWorkerTokens;
 
     const abortController = new AbortController();
     const handle: ActiveWorkerHandle = {
@@ -1220,6 +1349,10 @@ export class WorkerPoolScheduler {
       attemptId,
       sessionId,
       cwd,
+      depth,
+      parentTaskId: task.parentTaskId,
+      rootGoal,
+      maxTokensBudget,
       abortController,
       settled: false,
       draining: false,
@@ -1232,8 +1365,9 @@ export class WorkerPoolScheduler {
     this.activeWorkers.set(task.taskId, handle);
     this.taskToSession.set(task.taskId, sessionId);
     this.sessionToTask.set(sessionId, task.taskId);
-    if (this.activeWorkers.size > this.peakConcurrency) {
-      this.peakConcurrency = this.activeWorkers.size;
+    const occupied = this.getOccupiedSlotCount();
+    if (occupied > this.peakConcurrency) {
+      this.peakConcurrency = occupied;
     }
 
     handle.unbindGuard = this.toolGuard.bindWorkerSession({
@@ -1244,6 +1378,10 @@ export class WorkerPoolScheduler {
       sessionId,
       cwd,
       writeScope: task.writeScope,
+      depth,
+      maxDepth: this.maxDepth,
+      parentTaskId: task.parentTaskId,
+      rootGoal,
       sandboxCeiling: opts.sandboxCeiling,
       onActivity: () => this.touchActivity(task.taskId, tx.txId),
     });
@@ -1286,6 +1424,35 @@ export class WorkerPoolScheduler {
         this.escalateWorker(handle, 'DSH subagents service is unavailable.');
       }
       return;
+    }
+
+    // Optional Git Worktree Physical Isolation: allocate an isolated detached worktree
+    // when isolationMode === 'worktree' and the workspace is a Git repo (falling back to 'mvcc' otherwise).
+    let effectiveCwd = explicitCwd;
+    const candidateRepoCwd = explicitCwd ?? handle.cwd;
+    if (
+      this.isolationMode === 'worktree' &&
+      candidateRepoCwd &&
+      this.worktreeManager.isGitRepo(candidateRepoCwd)
+    ) {
+      try {
+        const alloc = await this.worktreeManager.allocateWorktree(
+          candidateRepoCwd,
+          handle.workerId,
+          handle.attemptId
+        );
+        if (handle.settled || handle.draining) {
+          await this.worktreeManager.cleanupWorktree(alloc.baseRepoDir, alloc.worktreeDir);
+          return;
+        }
+        handle.worktreeDir = alloc.worktreeDir;
+        handle.baseRepoCwd = alloc.baseRepoDir;
+        handle.cwd = alloc.worktreeDir;
+        effectiveCwd = alloc.worktreeDir;
+        this.rebindWorkerSession(handle, handle.sessionId, handle.agent);
+      } catch {
+        // Gracefully fall back to shared MVCC mode if worktree allocation fails (e.g., unborn HEAD)
+      }
     }
 
     const resolveSubagentProvider = (): string => {
@@ -1368,7 +1535,7 @@ export class WorkerPoolScheduler {
       } = {
         prompt: promptBlocks,
         agentOptions,
-        ...(explicitCwd ? { cwd: explicitCwd } : {}),
+        ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
       };
 
       const compatSpec: DshSubagentActivationSpec = {
@@ -1377,7 +1544,7 @@ export class WorkerPoolScheduler {
         label: `SafeSwarm: ${handle.taskId}`,
         agentOptions,
         request: jsonSafeRequest,
-        ...(explicitCwd ? { cwd: explicitCwd } : {}),
+        ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
         ...(supervisorAgent ? { parent: supervisorAgent } : {}),
         signal: handle.abortController.signal,
       };
@@ -1397,19 +1564,21 @@ export class WorkerPoolScheduler {
         activation.agent ??
         (realSessionId ? this.ctx.get<DshAgentsService>('agents')?.get?.(realSessionId) : undefined);
 
-      // Capture the real child session cwd (inherited from parent if explicitCwd was omitted)
-      try {
-        const wdSvc = this.ctx.get<DshWorkingDirectoryService>('workingDirectory');
-        const childCwd =
-          resolvedAgent?.session?.header?.cwd ??
-          activation.session?.header?.cwd ??
-          wdSvc?.get?.(resolvedAgent?.session ?? activation.session) ??
-          explicitCwd;
-        if (childCwd) {
-          handle.cwd = childCwd;
+      // Capture the real child session cwd (keep isolated worktreeDir if allocated)
+      if (!handle.worktreeDir) {
+        try {
+          const wdSvc = this.ctx.get<DshWorkingDirectoryService>('workingDirectory');
+          const childCwd =
+            resolvedAgent?.session?.header?.cwd ??
+            activation.session?.header?.cwd ??
+            wdSvc?.get?.(resolvedAgent?.session ?? activation.session) ??
+            effectiveCwd;
+          if (childCwd) {
+            handle.cwd = childCwd;
+          }
+        } catch {
+          // Keep existing handle.cwd
         }
-      } catch {
-        // Keep existing handle.cwd
       }
 
       if (realSessionId) {
@@ -1462,15 +1631,87 @@ export class WorkerPoolScheduler {
           if (outcome.isError) {
             throw new Error(`Worker activation returned error: ${outcome.text || outcome.rawPreview}`);
           }
-          const tx = this.ledger.getTransaction(handle.txId);
-          const hasWrites = Boolean(tx && tx.writeSet.length > 0);
-          if (!hasWrites && !outcome.text && handle.tokensUsed === 0 && handle.turnsUsed === 0) {
-            throw new Error(
-              `Worker exited with 0 writes, 0 tokens, and empty output (raw=${outcome.rawPreview || 'empty'})`
-            );
+          const wtDir = handle.worktreeDir;
+          const baseDir = handle.baseRepoCwd;
+          if (wtDir && baseDir) {
+            // Detach worktree refs so releaseHandle() does not delete it before serialized merge completes
+            handle.worktreeDir = undefined;
+            handle.baseRepoCwd = undefined;
+            const prevPending = this.pendingWorktreeOps.get(handle.runId) ?? 0;
+            this.pendingWorktreeOps.set(handle.runId, prevPending + 1);
+            try {
+              const diff = await this.worktreeManager.collectDiffAndChangedFiles(wtDir);
+              const txBeforeSync = this.ledger.getTransaction(handle.txId);
+              const existingWritePaths = new Set((txBeforeSync?.writeSet ?? []).map((w) => w.path));
+              for (const changed of diff.changedFiles) {
+                if (existingWritePaths.has(changed.path)) continue;
+                try {
+                  if (changed.operation === 'delete') {
+                    this.occ.recordWrite(
+                      handle.txId,
+                      changed.path,
+                      undefined,
+                      `worktree:delete:${changed.path}`,
+                      { operation: 'delete' }
+                    );
+                  } else {
+                    const absInWt = resolve(wtDir, changed.path);
+                    const content = existsSync(absInWt) ? readFileSync(absInWt, 'utf8') : '';
+                    this.occ.recordWrite(
+                      handle.txId,
+                      changed.path,
+                      content,
+                      `worktree:${changed.operation}:${changed.path}`,
+                      { operation: changed.operation }
+                    );
+                  }
+                } catch (syncErr) {
+                  if (!(syncErr instanceof StaleTransactionError)) throw syncErr;
+                }
+              }
+
+              const txAfterSync = this.ledger.getTransaction(handle.txId);
+              const hasWrites = Boolean(txAfterSync && txAfterSync.writeSet.length > 0);
+              if (!hasWrites && !outcome.text && handle.tokensUsed === 0 && handle.turnsUsed === 0) {
+                throw new Error(
+                  `Worker exited with 0 writes, 0 tokens, and empty output (raw=${outcome.rawPreview || 'empty'})`
+                );
+              }
+              const summary =
+                outcome.text || (hasWrites ? 'Completed file writes cleanly.' : 'Worker finished.');
+
+              // Serialize OCC + Contract Guard validation + physical workspace merge via Merge Queue
+              await this.worktreeManager.enqueueMerge(baseDir, async () => {
+                const commitRes = this.completeWorkerTask(handle.taskId, summary, handle.txId);
+                if (commitRes.ok && diff.changedFiles.length > 0) {
+                  await this.worktreeManager.mergeIntoWorkspaceUnlocked(
+                    baseDir,
+                    wtDir,
+                    diff.changedFiles
+                  );
+                }
+              });
+            } finally {
+              await this.worktreeManager.cleanupWorktree(baseDir, wtDir);
+              const remaining = (this.pendingWorktreeOps.get(handle.runId) ?? 1) - 1;
+              if (remaining <= 0) {
+                this.pendingWorktreeOps.delete(handle.runId);
+              } else {
+                this.pendingWorktreeOps.set(handle.runId, remaining);
+              }
+              this.checkRunCompletion(handle.runId);
+            }
+          } else {
+            const tx = this.ledger.getTransaction(handle.txId);
+            const hasWrites = Boolean(tx && tx.writeSet.length > 0);
+            if (!hasWrites && !outcome.text && handle.tokensUsed === 0 && handle.turnsUsed === 0) {
+              throw new Error(
+                `Worker exited with 0 writes, 0 tokens, and empty output (raw=${outcome.rawPreview || 'empty'})`
+              );
+            }
+            const summary = outcome.text || (hasWrites ? 'Completed file writes cleanly.' : 'Worker finished.');
+            this.completeWorkerTask(handle.taskId, summary, handle.txId);
           }
-          const summary = outcome.text || (hasWrites ? 'Completed file writes cleanly.' : 'Worker finished.');
-          this.completeWorkerTask(handle.taskId, summary, handle.txId);
         }
         return;
       } catch (err) {
@@ -1914,6 +2155,10 @@ export class WorkerPoolScheduler {
         sessionId: realSessionId,
         cwd: handle.cwd,
         writeScope: task?.writeScope ?? [],
+        depth: handle.depth,
+        maxDepth: this.maxDepth,
+        parentTaskId: handle.parentTaskId,
+        rootGoal: handle.rootGoal,
         sandboxCeiling: opts?.sandboxCeiling,
         onActivity: () => this.touchActivity(handle.taskId, handle.txId),
       },
@@ -1949,9 +2194,17 @@ export class WorkerPoolScheduler {
   private releaseHandle(handle: ActiveWorkerHandle): void {
     this.clearWatchdogs(handle);
     handle.unbindGuard?.();
+    this.yieldedSlotTaskIds.delete(handle.taskId);
     this.activeWorkers.delete(handle.taskId);
     this.taskToSession.delete(handle.taskId);
     this.sessionToTask.delete(handle.sessionId);
+    if (handle.worktreeDir && handle.baseRepoCwd) {
+      const wtDir = handle.worktreeDir;
+      const baseDir = handle.baseRepoCwd;
+      handle.worktreeDir = undefined;
+      handle.baseRepoCwd = undefined;
+      void this.worktreeManager.cleanupWorktree(baseDir, wtDir);
+    }
   }
 
   private buildWorkerPrompt(
@@ -1960,11 +2213,23 @@ export class WorkerPoolScheduler {
     txId: string,
     snapshotVersion: number
   ): string {
+    const run = this.ledger.getRun(task.runId);
+    const depth = task.depth ?? 1;
+    const rootGoal = task.rootGoal ?? run?.goal;
     const lines = [
-      `You are SafeSwarm Worker '${workerId}' executing task '${task.taskId}' (MVCC snapshot v${snapshotVersion}, tx=${txId}).`,
+      `You are SafeSwarm Worker '${workerId}' executing task '${task.taskId}' (MVCC snapshot v${snapshotVersion}, tx=${txId}, depth=${depth}/${this.maxDepth}).`,
       `Title: ${task.title}`,
       `Description: ${task.description}`,
     ];
+    if (depth > 1 || task.parentTaskId) {
+      lines.push(`Root Goal (immutable): ${rootGoal ?? '(unspecified)'}`);
+      lines.push(`Delegated By: ${task.parentTaskId ?? 'squad-lead'} (leaf depth=${depth}; do NOT spawn sub-tasks)`);
+    } else if (this.maxDepth >= 2) {
+      lines.push(`Root Goal (immutable): ${rootGoal ?? '(unspecified)'}`);
+      lines.push(
+        `Delegation Policy: You are a depth=1 squad-lead (maxDepth=${this.maxDepth}). You may optionally delegate bounded depth=2 leaf subtasks via swarm_add_tasks + swarm_dispatch + swarm_wait strictly within your writeScope and token budget (>=15% reserve retained).`
+      );
+    }
     if (task.writeScope.length > 0) {
       lines.push(`Allowed Write Scope: ${task.writeScope.join(', ')}`);
     }
@@ -2076,6 +2341,7 @@ export class WorkerPoolScheduler {
   }
 
   private isRunIdle(runId: string): boolean {
+    if ((this.pendingWorktreeOps.get(runId) ?? 0) > 0) return false;
     for (const h of this.activeWorkers.values()) {
       if (h.runId === runId) return false;
     }

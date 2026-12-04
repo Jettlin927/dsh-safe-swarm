@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1620,6 +1621,307 @@ describe('dsh-safe-swarm DSH Bridge & Scheduler', () => {
     } finally {
       server.close();
       runtime.dispose();
+    }
+  });
+
+  it('v0.2.1: maxDepth=2 enforces all 5 guardrails (depth=1 delegates with narrowed scope, >=15% budget reserve, slot yield, rootGoal; depth=2 leaf blocked)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-safe-swarm-depth2-'));
+    const mock = createMockDshContext();
+    const runtime = createSafeSwarmRuntime(mock.ctx, {
+      inMemoryOnly: true,
+      maxConcurrency: 1, // Strict concurrency=1 proves Guardrail #4 slot yield prevents deadlock!
+      maxWorkerTokens: 10_000,
+      maxDepth: 2,
+      spawnStaggerMs: 0,
+    });
+
+    const server = http.createServer((req, res) => {
+      void runtime.httpRoutes.handleRequest(req, res);
+    });
+
+    try {
+      // 1. Verify /api/config exposes & hot-updates isolationMode and maxDepth (clamped 1..2)
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as { port: number };
+      const base = `http://127.0.0.1:${port}/dsh-safe-swarm`;
+
+      const cfgGet = (await (await fetch(`${base}/api/config`)).json()) as any;
+      assert.equal(cfgGet.config.isolationMode, 'mvcc');
+      assert.equal(cfgGet.config.maxDepth, 2);
+
+      const cfgPost = (
+        await (
+          await fetch(`${base}/api/config`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ isolationMode: 'worktree', maxDepth: 99 }),
+          })
+        ).json()
+      ) as any;
+      assert.equal(cfgPost.config.isolationMode, 'worktree');
+      assert.equal(cfgPost.config.maxDepth, 2, 'maxDepth must be clamped to 1..2');
+
+      // Reset isolationMode to mvcc for the depth=2 delegation flow
+      await fetch(`${base}/api/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isolationMode: 'mvcc', maxDepth: 2 }),
+      });
+
+      const addTasksTool = mock.tools.get('swarm_add_tasks')!;
+      const dispatchTool = mock.tools.get('swarm_dispatch')!;
+      const waitTool = mock.tools.get('swarm_wait')!;
+
+      const observedPrompts = new Map<string, string>();
+      const leafGuardBlocks: string[] = [];
+      let scopeRejectionCaught = false;
+      let leafToolCallBlocked = false;
+
+      mock.setActivationHandler(async (spec) => {
+        const label = spec.label ?? '';
+        const taskId = label.replace(/^SafeSwarm:\s*/, '').trim();
+        const sid = `sess-${taskId}`;
+        const promptText =
+          typeof spec.prompt === 'string'
+            ? spec.prompt
+            : Array.isArray(spec.prompt)
+              ? spec.prompt.map((b) => b.text).join('\n')
+              : '';
+        observedPrompts.set(taskId, promptText);
+
+        const result = (async () => {
+          // Wait one tick so scheduler binds realSessionId to toolGuard
+          await new Promise((r) => setTimeout(r, 15));
+
+          if (taskId === 'T-lead') {
+            // Guardrail #3: Out-of-scope child writeScope MUST be rejected
+            try {
+              await addTasksTool.execute(
+                {
+                  tasks: ['T-bad|Escape scope|write:src/billing/pay.ts|Out of parent scope'],
+                },
+                { sessionId: sid }
+              );
+            } catch (err) {
+              if (err instanceof Error && err.message.includes('exceeds parent')) {
+                scopeRejectionCaught = true;
+              }
+            }
+
+            // Valid narrowed delegation of 2 depth=2 leaf tasks
+            const added = (await addTasksTool.execute(
+              {
+                tasks: [
+                  'T-leaf-1|JWT helper|write:src/auth/jwt.ts|Implement JWT helper',
+                  'T-leaf-2|Session helper|write:src/auth/session.ts|Implement session helper',
+                ],
+              },
+              { sessionId: sid }
+            )) as any;
+            assert.equal(added.ok, true);
+            assert.equal(added.addedCount, 2);
+
+            // Dispatch children & call swarm_wait (Guardrail #4 yields parent slot even at maxConcurrency=1!)
+            await dispatchTool.execute({}, { sessionId: sid });
+            const waitRes = (await waitTool.execute(
+              { mode: 'drained', timeoutMs: 5_000 },
+              { sessionId: sid }
+            )) as any;
+            assert.equal(waitRes.ok, true);
+            assert.equal(waitRes.timedOut, false, 'Parent slot yield must allow children to drain without deadlock');
+
+            return { summary: 'Squad-lead finished delegating and aggregating', usage: { totalTokens: 500 } };
+          }
+
+          if (taskId === 'T-leaf-1') {
+            // Guardrail #1: Leaf depth=2 worker MUST be blocked by tool-guard from calling delegation tools
+            for (const blockedTool of ['swarm_plan_dag', 'swarm_add_tasks', 'swarm_dispatch']) {
+              const guardErr = runtime.toolGuard.evaluateGuard({
+                name: blockedTool,
+                arguments: {},
+                sessionId: sid,
+              });
+              if (guardErr) leafGuardBlocks.push(guardErr);
+
+              const approval = runtime.toolGuard.evaluateApproval({
+                toolName: blockedTool,
+                arguments: {},
+                sessionId: sid,
+              });
+              assert.equal(approval, 'rejected', `${blockedTool} approval must be rejected at depth=2`);
+            }
+
+            // Also verify direct tool execution is blocked at depth=2
+            try {
+              await addTasksTool.execute(
+                { tasks: ['T-grandchild|Fork bomb|write:src/auth/jwt.ts|Should fail'] },
+                { sessionId: sid }
+              );
+            } catch (err) {
+              if (err instanceof Error && err.message.includes('BLOCKED')) {
+                leafToolCallBlocked = true;
+              }
+            }
+
+            // Write expected output file cleanly on first attempt
+            mkdirSync(join(tmpDir, 'src/auth'), { recursive: true });
+            const jwtCode = 'export function signJwt(sub: string): string { return sub; }\n';
+            writeFileSync(join(tmpDir, 'src/auth/jwt.ts'), jwtCode, 'utf8');
+            const leaf1Binding = runtime.toolGuard.getBinding(sid);
+            if (leaf1Binding) {
+              runtime.occ.recordWrite(
+                leaf1Binding.txId,
+                'src/auth/jwt.ts',
+                jwtCode,
+                'Create JWT helper'
+              );
+            }
+
+            return { summary: 'JWT helper done', usage: { totalTokens: 300 } };
+          }
+
+          if (taskId === 'T-leaf-2') {
+            mkdirSync(join(tmpDir, 'src/auth'), { recursive: true });
+            const sessCode = 'export function createSession(id: string): string { return id; }\n';
+            writeFileSync(join(tmpDir, 'src/auth/session.ts'), sessCode, 'utf8');
+            const leaf2Binding = runtime.toolGuard.getBinding(sid);
+            if (leaf2Binding) {
+              runtime.occ.recordWrite(
+                leaf2Binding.txId,
+                'src/auth/session.ts',
+                sessCode,
+                'Create session helper'
+              );
+            }
+          }
+
+          return { summary: `${taskId} done`, usage: { totalTokens: 250 } };
+        })();
+
+        return { sessionId: sid, result };
+      });
+
+      const rootGoal = 'Ship zero-trust auth subsystem without intent drift';
+      const run = runtime.ledger.createRun({ goal: rootGoal, maxConcurrency: 1 });
+      runtime.ledger.registerTasks(run.runId, [
+        {
+          taskId: 'T-lead',
+          title: 'Auth squad lead',
+          description: 'Coordinate auth helpers',
+          writeScope: ['src/auth/**'],
+        },
+      ]);
+
+      runtime.scheduler.dispatchRun(run.runId, { cwd: tmpDir });
+      await runtime.scheduler.waitForRunIdle(run.runId);
+
+      // Verify all 5 guardrails!
+      assert.equal(scopeRejectionCaught, true, 'Guardrail #3: out-of-scope child writeScope must be rejected');
+      assert.equal(leafGuardBlocks.length, 3, 'Guardrail #1: all 3 delegation tools must be blocked at depth=2');
+      assert.equal(leafToolCallBlocked, true, 'Guardrail #1: direct delegation tool call must throw at depth=2');
+
+      const leaf1 = runtime.ledger.getTask('T-leaf-1', run.runId);
+      const leaf2 = runtime.ledger.getTask('T-leaf-2', run.runId);
+      assert.equal(leaf1?.status, 'committed');
+      assert.equal(leaf2?.status, 'committed');
+      assert.equal(leaf1?.depth, 2);
+      assert.equal(leaf1?.parentTaskId, 'T-lead');
+      assert.equal(leaf1?.rootGoal, rootGoal);
+
+      // Guardrail #2: 2 * childBudget <= 10_000 - ceil(10_000 * 0.15) = 8_500
+      assert.ok(leaf1?.maxTokensBudget && leaf2?.maxTokensBudget);
+      assert.ok(
+        leaf1.maxTokensBudget + leaf2.maxTokensBudget <= 8_500,
+        `Expected sliced budgets (${leaf1.maxTokensBudget} + ${leaf2.maxTokensBudget}) <= 8500 (15% parent reserve)`
+      );
+
+      // Guardrail #5: Immutable rootGoal injected into depth=2 prompt
+      assert.ok(
+        observedPrompts.get('T-leaf-1')?.includes(`Root Goal (immutable): ${rootGoal}`),
+        'Guardrail #5: delegated child prompt must include immutable rootGoal'
+      );
+      assert.equal(runtime.ledger.getRun(run.runId)?.status, 'completed');
+    } finally {
+      server.close();
+      runtime.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('v0.2.1: Scheduler isolationMode=worktree runs 2 concurrent workers in detached git worktrees and merges cleanly via Merge Queue', async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), 'dsh-safe-swarm-sched-wt-'));
+    const mock = createMockDshContext();
+    const runtime = createSafeSwarmRuntime(mock.ctx, {
+      inMemoryOnly: true,
+      isolationMode: 'worktree',
+      maxConcurrency: 2,
+      spawnStaggerMs: 0,
+    });
+
+    try {
+      const git = (args: string[]) =>
+        execFileSync('git', args, { cwd: repoDir, windowsHide: true, encoding: 'utf8' });
+      git(['init']);
+      git(['config', 'user.email', 'test@dsh-safe-swarm.local']);
+      git(['config', 'user.name', 'SafeSwarm Test']);
+      mkdirSync(join(repoDir, 'src'), { recursive: true });
+      writeFileSync(join(repoDir, 'src/index.ts'), 'export const init = true;\n', 'utf8');
+      git(['add', '-A']);
+      git(['commit', '-m', 'init']);
+
+      const workerCwds: string[] = [];
+      mock.setActivationHandler(async (spec) => {
+        const taskId = (spec.label ?? '').replace(/^SafeSwarm:\s*/, '').trim();
+        const wtCwd = spec.cwd ?? '';
+        workerCwds.push(wtCwd);
+
+        const result = (async () => {
+          assert.ok(wtCwd && wtCwd !== repoDir, 'Worker must run in an isolated worktree directory');
+          mkdirSync(join(wtCwd, 'src'), { recursive: true });
+          const fileName = taskId === 'WT-1' ? 'src/wt1.ts' : 'src/wt2.ts';
+          writeFileSync(join(wtCwd, fileName), `export const from = '${taskId}';\n`, 'utf8');
+          return { summary: `Wrote ${fileName} in isolated worktree`, usage: { totalTokens: 200 } };
+        })();
+
+        return { sessionId: `sess-${taskId}`, result };
+      });
+
+      const run = runtime.ledger.createRun({ goal: 'Worktree isolated parallel run', maxConcurrency: 2 });
+      runtime.ledger.registerTasks(run.runId, [
+        {
+          taskId: 'WT-1',
+          title: 'Write wt1',
+          description: 'Create src/wt1.ts',
+          writeScope: ['src/wt1.ts'],
+          expectedOutputs: ['src/wt1.ts'],
+        },
+        {
+          taskId: 'WT-2',
+          title: 'Write wt2',
+          description: 'Create src/wt2.ts',
+          writeScope: ['src/wt2.ts'],
+          expectedOutputs: ['src/wt2.ts'],
+        },
+      ]);
+
+      runtime.scheduler.dispatchRun(run.runId, { cwd: repoDir });
+      await runtime.scheduler.waitForRunIdle(run.runId);
+
+      assert.equal(runtime.ledger.getRun(run.runId)?.status, 'completed');
+      assert.equal(workerCwds.length, 2);
+      assert.notEqual(workerCwds[0], workerCwds[1]);
+
+      // Both files merged into main repo workspace cleanly
+      assert.equal(readFileSync(join(repoDir, 'src/wt1.ts'), 'utf8'), "export const from = 'WT-1';\n");
+      assert.equal(readFileSync(join(repoDir, 'src/wt2.ts'), 'utf8'), "export const from = 'WT-2';\n");
+
+      // Both worktrees cleaned up automatically
+      assert.equal(existsSync(workerCwds[0]), false);
+      assert.equal(existsSync(workerCwds[1]), false);
+      assert.equal(runtime.scheduler.getWorktreeManager().getActiveWorktreeCount(), 0);
+    } finally {
+      runtime.dispose();
+      rmSync(repoDir, { recursive: true, force: true });
     }
   });
 });

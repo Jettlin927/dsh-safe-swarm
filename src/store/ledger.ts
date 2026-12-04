@@ -337,6 +337,10 @@ export interface RegisterTaskInput {
   expectedOutputs?: string[];
   acceptanceCriteria?: string;
   maxAttempts?: number;
+  depth?: number;
+  parentTaskId?: string;
+  rootGoal?: string;
+  maxTokensBudget?: number;
 }
 
 export interface SwarmLedgerOptions {
@@ -763,6 +767,10 @@ export class SwarmLedger {
         maxAttempts: item.maxAttempts ?? 3,
         turnsUsed: 0,
         tokensUsed: 0,
+        depth: item.depth ?? 1,
+        parentTaskId: item.parentTaskId,
+        rootGoal: item.rootGoal ?? run.goal,
+        maxTokensBudget: item.maxTokensBudget,
         createdAt: now,
         updatedAt: now,
       };

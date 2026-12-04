@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import type { OccEngine } from '../mvcc/occ-engine.js';
 import { StaleAttemptError, type RegisterTaskInput, type SwarmLedger } from '../store/ledger.js';
 import { sha256 } from '../store/ledger.js';
-import type { RoleRouteConfig, SwarmEvent } from '../types.js';
+import type { IsolationMode, RoleRouteConfig, SwarmEvent } from '../types.js';
 import type {
   Disposer,
   DshConnectionService,
@@ -52,6 +52,8 @@ export interface LiveConfigSnapshot {
   storageDir: string;
   enableStrictContractCheck: boolean;
   enableDiskRollback: boolean;
+  isolationMode: IsolationMode;
+  maxDepth: number;
   maxAttemptSeconds: number;
   idleTimeoutSeconds: number;
   spawnStaggerMs: number;

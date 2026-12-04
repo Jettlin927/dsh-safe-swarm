@@ -33,6 +33,14 @@ export interface WorkerBinding {
   sessionId: string;
   cwd: string;
   writeScope: string[];
+  /** Delegation depth of this worker (1 = direct supervisor worker, 2 = leaf child) */
+  depth?: number;
+  /** Maximum allowed delegation depth for the run (clamped 1..2) */
+  maxDepth?: number;
+  /** Parent task ID if delegated by a depth=1 squad-lead */
+  parentTaskId?: string;
+  /** Immutable root goal of the run */
+  rootGoal?: string;
   sandboxCeiling?: SandboxCeilingMode;
   onActivity?: () => void;
   isSupervisor?: boolean;
@@ -83,6 +91,12 @@ const SHELL_TOOL_NAMES = new Set([
   'exec',
   'terminal',
   'execute_command',
+]);
+
+const DELEGATION_TOOL_NAMES = new Set([
+  'swarm_plan_dag',
+  'swarm_add_tasks',
+  'swarm_dispatch',
 ]);
 
 const ORCHESTRATION_TOOL_NAMES = new Set([
@@ -275,6 +289,20 @@ export class DshToolGuardAdapter {
       return undefined;
     }
 
+    // Depth=2 Guardrail #1: Leaf workers (depth >= maxDepth) are strictly blocked from
+    // calling delegation tools (fork-bomb prevention).
+    if (DELEGATION_TOOL_NAMES.has(toolName)) {
+      const depth = binding.depth ?? 1;
+      const maxDepth = binding.maxDepth ?? 1;
+      if (depth >= maxDepth) {
+        const msg =
+          `BLOCKED: Worker '${binding.workerId}' at depth=${depth} reached maxDepth=${maxDepth} ` +
+          `and cannot call '${toolName}' (fork-bomb prevention).`;
+        this.recordGuardBlock(exec, undefined, msg, binding);
+        return msg;
+      }
+    }
+
     const cwd = this.resolveCwd(exec, binding);
     const isWrite = WRITE_TOOL_NAMES.has(toolName);
     const isDelete = DELETE_TOOL_NAMES.has(toolName);
@@ -378,6 +406,15 @@ export class DshToolGuardAdapter {
     }
 
     if (SAFE_WORKER_TOOLS.has(toolName)) {
+      return 'allowed-once';
+    }
+
+    if (
+      DELEGATION_TOOL_NAMES.has(toolName) ||
+      toolName === 'swarm_wait' ||
+      toolName === 'swarm_status'
+    ) {
+      // Already passed depth < maxDepth check in evaluateGuard above
       return 'allowed-once';
     }
 
@@ -649,7 +686,7 @@ export class DshToolGuardAdapter {
     return '';
   }
 
-  private isPathInScope(targetPath: string, writeScope: string[]): boolean {
+  isPathInScope(targetPath: string, writeScope: string[]): boolean {
     const normTarget = normalizePath(targetPath);
     return writeScope.some((scope) => {
       const normScope = normalizePath(scope);

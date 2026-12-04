@@ -17,7 +17,7 @@ import type {
   DshToolsService,
 } from './dsh-types.js';
 import type { WorkerPoolScheduler } from './scheduler.js';
-import type { DshToolGuardAdapter } from './tool-guard.js';
+import type { DshToolGuardAdapter, WorkerBinding } from './tool-guard.js';
 import { toLosslessJson } from './json-safe.js';
 
 export const SUPERVISOR_TOOL_NAMES = [
@@ -280,6 +280,74 @@ export function normalizeRawTasks(raw: unknown): RegisterTaskInput[] {
 export function createSwarmToolDefinitions(deps: RegisterSwarmToolsDeps): DshToolDefinition[] {
   const { ledger, occ, scheduler, toolGuard } = deps;
 
+  const resolveCallerBinding = (execCtx?: {
+    sessionId?: string;
+    agent?: { id?: string; sessionId?: string; session?: { id?: string } };
+  }): WorkerBinding | undefined => {
+    const sid =
+      execCtx?.sessionId ??
+      execCtx?.agent?.sessionId ??
+      execCtx?.agent?.session?.id ??
+      execCtx?.agent?.id;
+    return sid ? toolGuard.getBinding(sid) : undefined;
+  };
+
+  /**
+   * Enforce Depth=2 Guardrails #1 (maxDepth), #2 (budget slicing >=15% parent reserve),
+   * #3 (narrowed writeScope), and #5 (immutable rootGoal propagation) when a bound worker
+   * delegates child tasks.
+   */
+  const applyDelegationGuardrails = (
+    binding: WorkerBinding,
+    runId: string,
+    tasks: RegisterTaskInput[],
+    fallbackGoal?: string
+  ): RegisterTaskInput[] => {
+    const parentDepth = binding.depth ?? 1;
+    const maxDepth = binding.maxDepth ?? scheduler.getMaxDepth();
+    if (parentDepth >= maxDepth) {
+      throw new Error(
+        `BLOCKED: Worker '${binding.workerId}' at depth=${parentDepth} reached maxDepth=${maxDepth} and cannot delegate subtasks.`
+      );
+    }
+
+    // Guardrail #3: Narrowed writeScope
+    if (binding.writeScope.length > 0) {
+      for (const t of tasks) {
+        if (!t.writeScope || t.writeScope.length === 0) {
+          t.writeScope = [...binding.writeScope];
+        } else {
+          for (const childPath of t.writeScope) {
+            if (!toolGuard.isPathInScope(childPath, binding.writeScope)) {
+              throw new Error(
+                `Delegated task '${t.taskId}' writeScope '${childPath}' exceeds parent '${binding.taskId}' writeScope [${binding.writeScope.join(', ')}].`
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // Guardrail #2: Hierarchical budget slicing (parent retains >=15% reserve)
+    const childBudget = scheduler.computeDelegatedChildBudget(
+      binding.taskId,
+      tasks.length,
+      runId
+    );
+
+    // Guardrail #5: Immutable rootGoal propagation
+    const rootGoal = binding.rootGoal ?? ledger.getRun(runId)?.goal ?? fallbackGoal;
+    const childDepth = parentDepth + 1;
+
+    return tasks.map((t) => ({
+      ...t,
+      depth: childDepth,
+      parentTaskId: binding.taskId,
+      rootGoal,
+      maxTokensBudget: childBudget,
+    }));
+  };
+
   const swarmPlanDag: DshToolDefinition = {
     name: 'swarm_plan_dag',
     description:
@@ -320,12 +388,34 @@ export function createSwarmToolDefinitions(deps: RegisterSwarmToolsDeps): DshToo
         rawInput: typeof args?.goal === 'string' ? args.goal : undefined,
       };
     },
-    async execute(args) {
+    async execute(args, execCtx) {
       const goal = String(args.goal ?? '').trim();
       if (!goal) {
         throw new Error('goal is required');
       }
-      const normalizedTasks = normalizeRawTasks(args.tasks);
+      const callerBinding = resolveCallerBinding(execCtx);
+      const rawTasks = normalizeRawTasks(args.tasks);
+
+      if (callerBinding && !callerBinding.isSupervisor) {
+        // Bound depth=1 squad-lead delegating into its own active run
+        const guardedTasks = applyDelegationGuardrails(
+          callerBinding,
+          callerBinding.runId,
+          rawTasks,
+          goal
+        );
+        const created = ledger.registerTasks(callerBinding.runId, guardedTasks);
+        const readyTaskIds = created.filter((t) => t.status === 'ready').map((t) => t.taskId);
+        return toLosslessJson({
+          ok: true,
+          runId: callerBinding.runId,
+          currentVersion: ledger.getCurrentVersion(callerBinding.runId),
+          taskCount: created.length,
+          readyTaskIds,
+          delegatedBy: callerBinding.taskId,
+          depth: (callerBinding.depth ?? 1) + 1,
+        });
+      }
 
       const run = ledger.createRun({
         runId: typeof args.runId === 'string' ? args.runId : undefined,
@@ -342,7 +432,7 @@ export function createSwarmToolDefinitions(deps: RegisterSwarmToolsDeps): DshToo
             : deps.defaultMaxConcurrency ?? 6,
       });
 
-      const created = ledger.registerTasks(run.runId, normalizedTasks);
+      const created = ledger.registerTasks(run.runId, rawTasks);
       const readyTaskIds = created.filter((t) => t.status === 'ready').map((t) => t.taskId);
 
       return toLosslessJson({
@@ -387,20 +477,25 @@ export function createSwarmToolDefinitions(deps: RegisterSwarmToolsDeps): DshToo
         rawInput: typeof args?.runId === 'string' ? args.runId : undefined,
       };
     },
-    async execute(args) {
+    async execute(args, execCtx) {
+      const callerBinding = resolveCallerBinding(execCtx);
       const runId =
         typeof args.runId === 'string' && args.runId.trim()
           ? args.runId.trim()
-          : ledger.getActiveRunId();
+          : callerBinding?.runId ?? ledger.getActiveRunId();
       if (!runId) {
         throw new Error('No active run found. Call swarm_plan_dag first.');
       }
-      const normalizedTasks = normalizeRawTasks(args.tasks);
+      let normalizedTasks = normalizeRawTasks(args.tasks);
       const existingInRun = new Set(ledger.listTasks(runId).map((t) => t.taskId));
       for (const t of normalizedTasks) {
         if (existingInRun.has(t.taskId)) {
           throw new Error(`Task '${t.taskId}' already exists in run '${runId}'.`);
         }
+      }
+
+      if (callerBinding && !callerBinding.isSupervisor) {
+        normalizedTasks = applyDelegationGuardrails(callerBinding, runId, normalizedTasks);
       }
 
       const added = ledger.registerTasks(runId, normalizedTasks);
@@ -448,16 +543,28 @@ export function createSwarmToolDefinitions(deps: RegisterSwarmToolsDeps): DshToo
       };
     },
     async execute(args, execCtx) {
+      const callerBinding = resolveCallerBinding(execCtx);
+      if (callerBinding && !callerBinding.isSupervisor) {
+        const parentDepth = callerBinding.depth ?? 1;
+        const maxDepth = callerBinding.maxDepth ?? scheduler.getMaxDepth();
+        if (parentDepth >= maxDepth) {
+          throw new Error(
+            `BLOCKED: Worker '${callerBinding.workerId}' at depth=${parentDepth} reached maxDepth=${maxDepth} and cannot call 'swarm_dispatch'.`
+          );
+        }
+      }
+
       const runId =
         typeof args.runId === 'string' && args.runId.trim()
           ? args.runId.trim()
-          : ledger.getActiveRunId();
+          : callerBinding?.runId ?? ledger.getActiveRunId();
       if (!runId) {
         throw new Error('No active run found. Call swarm_plan_dag first.');
       }
 
       const result = scheduler.dispatchRun(runId, {
-        supervisorAgent: execCtx?.agent,
+        supervisorAgent:
+          callerBinding && !callerBinding.isSupervisor ? undefined : execCtx?.agent,
         workerRoute:
           typeof args.workerModel === 'string'
             ? {
@@ -639,13 +746,19 @@ export function createSwarmToolDefinitions(deps: RegisterSwarmToolsDeps): DshToo
         return false;
       };
 
+      const callerBinding = resolveCallerBinding(execCtx);
+      const isBoundWorker = Boolean(callerBinding && !callerBinding.isSupervisor);
+
       const isConditionMetNow = (): boolean => {
         const run = ledger.getRun(runId);
         if (mode === 'terminal') {
           return Boolean(run && TERMINAL_RUN_STATUSES.has(run.status));
         }
         if (mode === 'drained') {
-          return scheduler.getActiveWorkerCount() === 0 && ledger.getReadyTasks(runId).length === 0;
+          const activeCount = isBoundWorker
+            ? scheduler.getOccupiedSlotCount()
+            : scheduler.getActiveWorkerCount();
+          return activeCount === 0 && ledger.getReadyTasks(runId).length === 0;
         }
         const existing = ledger.getEvents(runId, afterSeq, 200);
         return existing.some(matchesEvent);
@@ -687,7 +800,15 @@ export function createSwarmToolDefinitions(deps: RegisterSwarmToolsDeps): DshToo
         });
       };
 
+      // Depth=2 Guardrail #4: Yield waiting parent worker's concurrency slot during swarm_wait
+      // so delegated child tasks can acquire slots without pool starvation deadlock.
+      const restoreSlot =
+        isBoundWorker && callerBinding
+          ? scheduler.yieldWorkerSlot(callerBinding.taskId)
+          : () => undefined;
+
       if (isConditionMetNow()) {
+        restoreSlot();
         return buildResponse(false);
       }
 
@@ -702,6 +823,7 @@ export function createSwarmToolDefinitions(deps: RegisterSwarmToolsDeps): DshToo
           unsub?.();
           if (timer) clearTimeout(timer);
           execCtx?.signal?.removeEventListener('abort', onAbort);
+          restoreSlot();
           resolve(buildResponse(timedOut));
         };
 

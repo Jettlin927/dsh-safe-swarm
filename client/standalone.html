@@ -575,6 +575,8 @@
         maxAttemptSeconds: 300,
         idleTimeoutSeconds: 90,
         spawnStaggerMs: 300,
+        isolationMode: 'mvcc',
+        maxDepth: 1,
       };
 
       function esc(v) {
@@ -708,6 +710,20 @@
                     <div class="field">
                       <label class="label">并发错峰间隔 (ms)</label>
                       <input class="input" type="number" name="spawnStaggerMs" min="0" max="10000" step="50" value="${esc(configDraft.spawnStaggerMs)}" />
+                    </div>
+                    <div class="field">
+                      <label class="label">隔离模式</label>
+                      <select class="select" name="isolationMode">
+                        <option value="mvcc" ${configDraft.isolationMode !== 'worktree' ? 'selected' : ''}>无锁 MVCC（默认）</option>
+                        <option value="worktree" ${configDraft.isolationMode === 'worktree' ? 'selected' : ''}>Git Worktree 物理隔离</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label class="label">最大委派深度</label>
+                      <select class="select" name="maxDepth">
+                        <option value="1" ${configDraft.maxDepth !== 2 ? 'selected' : ''}>1 · 单层并发（默认）</option>
+                        <option value="2" ${configDraft.maxDepth === 2 ? 'selected' : ''}>2 · 两层组长派活</option>
+                      </select>
                     </div>
                   </div>
                   <div class="section-box">
@@ -1293,7 +1309,14 @@
           const res = await fetch(`${API_BASE}/config`, { headers: { Accept: 'application/json' } });
           if (res.ok) {
             const json = await res.json();
-            if (json.config) configDraft = { ...configDraft, ...json.config };
+            if (json.config) {
+              configDraft = {
+                ...configDraft,
+                ...json.config,
+                isolationMode: json.config.isolationMode === 'worktree' ? 'worktree' : 'mvcc',
+                maxDepth: Number(json.config.maxDepth) === 2 ? 2 : 1,
+              };
+            }
             if (Array.isArray(json.availableModels)) {
               availableModels = json.availableModels.map(m =>
                 typeof m === 'string'
@@ -1340,6 +1363,8 @@
           maxAttemptSeconds: Math.max(10, Math.min(3600, Number(fd.get('maxAttemptSeconds') || 300))),
           idleTimeoutSeconds: Math.max(5, Math.min(1800, Number(fd.get('idleTimeoutSeconds') || 90))),
           spawnStaggerMs: Number.isFinite(staggerRaw) ? Math.max(0, Math.min(10000, staggerRaw)) : 300,
+          isolationMode: String(fd.get('isolationMode') || 'mvcc') === 'worktree' ? 'worktree' : 'mvcc',
+          maxDepth: Number(fd.get('maxDepth') || 1) === 2 ? 2 : 1,
         };
         if (location.protocol === 'file:') {
           settingsMsg = '已保存（本地预览）';
