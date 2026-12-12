@@ -247,7 +247,7 @@ export class OccEngine {
   recordWrite(
     txId: string,
     rawPath: string,
-    newContent: string | undefined,
+    newContent: string | Buffer | undefined,
     purpose: string,
     options?: RecordWriteOptions,
   ): WriteEntry {
@@ -264,7 +264,9 @@ export class OccEngine {
     const entry: WriteEntry = {
       path,
       operation: priorWrite?.operation === 'create' && operation === 'modify' ? 'create' : operation,
-      newContent,
+      newContent: Buffer.isBuffer(newContent)
+        ? (isContractTextEligible(path, newContent) ? newContent.toString('utf8') : undefined)
+        : newContent,
       newContentHash,
       previousContentHash: priorWrite?.previousContentHash ?? existingArtifact?.contentHash,
       preWriteExisted: priorWrite?.preWriteExisted ?? options?.preWriteExisted,
@@ -335,6 +337,21 @@ export class OccEngine {
     const currentVersion = this.ledger.getCurrentVersion(runId);
     const concurrentCommits = this.ledger.getCommittedTransactionsSince(runId, tx.snapshotVersion);
     const conflicts: ConflictDetail[] = [];
+
+    const effectiveCwd = options?.cwd ?? this.defaultCwd;
+    const task = this.ledger.getTask(tx.taskId, runId);
+    const expectedOutputs = task?.expectedOutputs ?? [];
+    const concreteWriteScopeFiles = extractConcreteWriteScopePaths(task?.writeScope ?? []);
+    // Auto-sync disk-verified outputs (expectedOutputs / concrete writeScope) into writeSet & artifact ledger
+    // so files written directly on disk (without going through recordWrite) still appear in Work Trace.
+    if (!options?.publish && effectiveCwd && existsSync(effectiveCwd)) {
+      const candidatePaths = Array.from(
+        new Set([...expectedOutputs, ...concreteWriteScopeFiles].map(normalizePath)),
+      );
+      if (candidatePaths.length > 0) {
+        this.syncDiskOutputsIntoWriteSet(tx, candidatePaths, effectiveCwd, task?.title);
+      }
+    }
 
     // (a) Read-Write & Write-Write OCC conflict detection
     for (const other of concurrentCommits) {
@@ -494,11 +511,6 @@ export class OccEngine {
     }
 
     // (d) Deterministic expectedOutputs, concrete writeScope & ghost-commit acceptance gate
-    const effectiveCwd = options?.cwd ?? this.defaultCwd;
-    const task = this.ledger.getTask(tx.taskId, runId);
-    const expectedOutputs = task?.expectedOutputs ?? [];
-    const concreteWriteScopeFiles = extractConcreteWriteScopePaths(task?.writeScope ?? []);
-
     if (expectedOutputs.length > 0) {
       if (effectiveCwd) {
         const outputConflicts = this.validateExpectedOutputs(expectedOutputs, effectiveCwd);
@@ -543,6 +555,10 @@ export class OccEngine {
       });
     }
 
+    if (conflicts.length === 0 && options?.publish) {
+      conflicts.push(...options.publish(tx));
+    }
+
     // If any conflicts detected -> Abort + Causal Partial Rollback + Optional Physical Disk Rollback!
     if (conflicts.length > 0) {
       const enableDiskRollback = options?.enableDiskRollback ?? this.defaultEnableDiskRollback;
@@ -558,16 +574,6 @@ export class OccEngine {
     }
 
     // -------------------- Commit --------------------
-    // Auto-sync disk-verified outputs (expectedOutputs / concrete writeScope) into writeSet & artifact ledger
-    // so files written directly on disk (without going through recordWrite) still appear in Work Trace.
-    if (effectiveCwd && existsSync(effectiveCwd)) {
-      const candidatePaths = Array.from(
-        new Set([...expectedOutputs, ...concreteWriteScopeFiles].map(normalizePath)),
-      );
-      if (candidatePaths.length > 0) {
-        this.syncDiskOutputsIntoWriteSet(tx, candidatePaths, effectiveCwd, task?.title);
-      }
-    }
 
     const commitVersion = this.ledger.incrementVersion(runId);
     tx.status = 'committed';

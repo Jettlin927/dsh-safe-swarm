@@ -354,6 +354,7 @@ export interface OrphanRecoveryResult {
 }
 
 export interface CommitValidationOptions {
+  publish?: (tx: WorkerTransaction) => ConflictDetail[];
   cwd?: string;
   enableDiskRollback?: boolean;
   expectedAttemptId?: string;

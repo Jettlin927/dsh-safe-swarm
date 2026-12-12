@@ -1033,7 +1033,7 @@ export function createSwarmToolDefinitions(deps: RegisterSwarmToolsDeps): DshToo
       }
 
       const summary = String(args.summary ?? 'Completed task.').trim();
-      return toLosslessJson(scheduler.completeWorkerTask(taskId, summary));
+      return toLosslessJson(await scheduler.completeWorkerTask(taskId, summary, binding?.txId));
     },
   };
 

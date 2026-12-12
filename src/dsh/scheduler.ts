@@ -19,13 +19,14 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { StaleTransactionError, type OccEngine } from '../mvcc/occ-engine.js';
 import { WorktreeIsolationManager } from '../mvcc/worktree-isolation.js';
 import { StaleAttemptError, type SwarmLedger } from '../store/ledger.js';
 import type {
   CommitResult,
+  CommitValidationOptions,
   ConflictReport,
   IsolationMode,
   ModelRouteSpec,
@@ -127,6 +128,7 @@ interface ActiveWorkerHandle {
   agent?: DshAgentInstance;
   unbindGuard?: Disposer;
   settled: boolean;
+  publishing?: boolean;
   draining: boolean;
   drainPromise?: Promise<void>;
   turnsUsed: number;
@@ -390,6 +392,7 @@ export class WorkerPoolScheduler {
   private readonly yieldedSlotTaskIds = new Set<string>();
   private readonly delegatedBudgetByParent = new Map<string, number>();
   private readonly pendingWorktreeOps = new Map<string, number>();
+  private readonly retryWritePaths = new WeakMap<TaskNode, string[]>();
   private readonly worktreeManager = new WorktreeIsolationManager();
   private readonly disposers: Disposer[] = [];
 
@@ -1003,11 +1006,11 @@ export class WorkerPoolScheduler {
    * Validates & commits the worker's MVCC transaction; on OCC conflict, rolls back dirty
    * physical writes and retries ONLY the contaminated worker(s) with injected conflict diff context.
    */
-  completeWorkerTask(
+  async completeWorkerTask(
     taskId: string,
     summary?: string,
     expectedTxId?: string
-  ): CommitResult | { ok: false; error: string } {
+  ): Promise<CommitResult | { ok: false; error: string }> {
     const handle = this.activeWorkers.get(taskId);
     if (!handle || handle.settled || handle.draining) {
       return { ok: false, error: `No active worker for task '${taskId}'` };
@@ -1015,6 +1018,58 @@ export class WorkerPoolScheduler {
     if (expectedTxId && handle.txId !== expectedTxId) {
       return { ok: false, error: `Stale transaction '${expectedTxId}' ignored for task '${taskId}'` };
     }
+    const { worktreeDir, baseRepoCwd, runId, txId } = handle;
+    if (!worktreeDir || !baseRepoCwd) return this.commitWorker(handle, summary, undefined);
+    if (handle.publishing) return { ok: false, error: 'Worktree publication already in progress' };
+    handle.publishing = true;
+    this.pendingWorktreeOps.set(runId, (this.pendingWorktreeOps.get(runId) ?? 0) + 1);
+    try {
+      const { changedFiles } = await this.worktreeManager.collectDiffAndChangedFiles(worktreeDir);
+      return await this.worktreeManager.enqueueMerge(baseRepoCwd, () => {
+        if (handle.settled || handle.draining || this.activeWorkers.get(taskId) !== handle) {
+          return { ok: false as const, error: 'Worktree attempt is no longer active' };
+        }
+        const tx = this.ledger.getTransaction(txId)!;
+        const prior = new Map(tx.writeSet.map(write => [write.path, write]));
+        tx.writeSet = [];
+        for (const { path, operation } of changedFiles) {
+          const content = operation === 'delete' ? undefined : readFileSync(resolve(worktreeDir, path));
+          const write = prior.get(path);
+          this.occ.recordWrite(txId, path, content, write?.purpose ?? `worktree:${operation}:${path}`, {
+            operation, markStatus: write?.markStatus, summary: write?.summary,
+          });
+        }
+        return this.commitWorker(handle, summary, current => {
+          const result = this.worktreeManager.publish(
+            baseRepoCwd, worktreeDir, current.writeSet, current.readSet.map(read => read.path)
+          );
+          return result.skippedPaths.map(path => ({
+            kind: current.writeSet.some(write => write.path === path)
+              ? 'write_write_conflict' : 'read_write_conflict',
+            path,
+            message: `Worktree publication rejected for '${path}': changed or inaccessible file`,
+          }));
+        });
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.escalateWorker(handle, `Worktree publication failed: ${message}`);
+      return { ok: false, error: message };
+    } finally {
+      await this.worktreeManager.cleanupWorktree(baseRepoCwd, worktreeDir);
+      const remaining = (this.pendingWorktreeOps.get(runId) ?? 1) - 1;
+      if (remaining > 0) this.pendingWorktreeOps.set(runId, remaining);
+      else this.pendingWorktreeOps.delete(runId);
+      this.checkRunCompletion(runId);
+    }
+  }
+
+  private commitWorker(
+    handle: ActiveWorkerHandle,
+    summary: string | undefined,
+    publish: CommitValidationOptions['publish']
+  ): CommitResult | { ok: false; error: string } {
+    const { taskId } = handle;
     handle.settled = true;
     this.clearWatchdogs(handle);
 
@@ -1040,11 +1095,13 @@ export class WorkerPoolScheduler {
     try {
       commitResult = this.occ.validateAndCommit(handle.txId, {
         cwd: handle.cwd,
-        enableDiskRollback: this.enableDiskRollback,
+        publish,
+        enableDiskRollback: !publish && this.enableDiskRollback,
         hasNonEmptyOutput: Boolean(summary && summary.trim().length > 0),
       });
     } catch (err) {
-      this.releaseHandle(handle);
+      handle.settled = false;
+      this.escalateWorker(handle, err instanceof Error ? err.message : String(err));
       if (err instanceof StaleTransactionError) {
         return { ok: false, error: err.message };
       }
@@ -1055,6 +1112,8 @@ export class WorkerPoolScheduler {
 
     if (commitResult.ok) {
       this.conflictContexts.delete(taskId);
+      const committedTask = this.ledger.getTask(taskId, handle.runId);
+      if (committedTask) this.retryWritePaths.delete(committedTask);
       // OccEngine already updated task to 'committed'; update summary/metrics
       this.ledger.updateTaskStatus(
         taskId,
@@ -1105,6 +1164,11 @@ export class WorkerPoolScheduler {
       }
     } else {
       const report = commitResult.conflictReport;
+      const retry = this.ledger.getTask(taskId, handle.runId);
+      if (retry?.status === 'conflict_rerun') {
+        const paths = report.conflicts.filter(c => c.kind === 'write_write_conflict').map(c => c.path);
+        this.retryWritePaths.set(retry, paths);
+      }
       const conflictPrompt = this.formatConflictContext(report);
 
       // OccEngine already marked contaminated tasks as 'conflict_rerun' or 'escalated'
@@ -1298,6 +1362,12 @@ export class WorkerPoolScheduler {
     }
     const dispatched: string[] = [];
     const readyTasks = this.ledger.getReadyTasks(runId);
+    const retrying = new Set<string>();
+    for (const handle of this.activeWorkers.values()) {
+      if (handle.runId !== runId || this.yieldedSlotTaskIds.has(handle.taskId)) continue;
+      const active = this.ledger.getTask(handle.taskId, runId);
+      if (active) for (const path of this.retryWritePaths.get(active) ?? []) retrying.add(path);
+    }
     const now = Date.now();
     let launchIndex = 0;
 
@@ -1312,6 +1382,9 @@ export class WorkerPoolScheduler {
       if (notBefore && notBefore > now) {
         continue;
       }
+      const paths = this.retryWritePaths.get(task) ?? [];
+      if (paths.some(path => retrying.has(path))) continue;
+      for (const path of paths) retrying.add(path);
       const staggerDelay = launchIndex * this.spawnStaggerMs;
       this.launchWorker(runId, task, staggerDelay);
       dispatched.push(task.taskId);
@@ -1450,8 +1523,9 @@ export class WorkerPoolScheduler {
         handle.cwd = alloc.worktreeDir;
         effectiveCwd = alloc.worktreeDir;
         this.rebindWorkerSession(handle, handle.sessionId, handle.agent);
-      } catch {
-        // Gracefully fall back to shared MVCC mode if worktree allocation fails (e.g., unborn HEAD)
+      } catch (error) {
+        this.escalateWorker(handle, `Worktree allocation failed: ${String(error)}`);
+        return;
       }
     }
 
@@ -1631,87 +1705,15 @@ export class WorkerPoolScheduler {
           if (outcome.isError) {
             throw new Error(`Worker activation returned error: ${outcome.text || outcome.rawPreview}`);
           }
-          const wtDir = handle.worktreeDir;
-          const baseDir = handle.baseRepoCwd;
-          if (wtDir && baseDir) {
-            // Detach worktree refs so releaseHandle() does not delete it before serialized merge completes
-            handle.worktreeDir = undefined;
-            handle.baseRepoCwd = undefined;
-            const prevPending = this.pendingWorktreeOps.get(handle.runId) ?? 0;
-            this.pendingWorktreeOps.set(handle.runId, prevPending + 1);
-            try {
-              const diff = await this.worktreeManager.collectDiffAndChangedFiles(wtDir);
-              const txBeforeSync = this.ledger.getTransaction(handle.txId);
-              const existingWritePaths = new Set((txBeforeSync?.writeSet ?? []).map((w) => w.path));
-              for (const changed of diff.changedFiles) {
-                if (existingWritePaths.has(changed.path)) continue;
-                try {
-                  if (changed.operation === 'delete') {
-                    this.occ.recordWrite(
-                      handle.txId,
-                      changed.path,
-                      undefined,
-                      `worktree:delete:${changed.path}`,
-                      { operation: 'delete' }
-                    );
-                  } else {
-                    const absInWt = resolve(wtDir, changed.path);
-                    const content = existsSync(absInWt) ? readFileSync(absInWt, 'utf8') : '';
-                    this.occ.recordWrite(
-                      handle.txId,
-                      changed.path,
-                      content,
-                      `worktree:${changed.operation}:${changed.path}`,
-                      { operation: changed.operation }
-                    );
-                  }
-                } catch (syncErr) {
-                  if (!(syncErr instanceof StaleTransactionError)) throw syncErr;
-                }
-              }
-
-              const txAfterSync = this.ledger.getTransaction(handle.txId);
-              const hasWrites = Boolean(txAfterSync && txAfterSync.writeSet.length > 0);
-              if (!hasWrites && !outcome.text && handle.tokensUsed === 0 && handle.turnsUsed === 0) {
-                throw new Error(
-                  `Worker exited with 0 writes, 0 tokens, and empty output (raw=${outcome.rawPreview || 'empty'})`
-                );
-              }
-              const summary =
-                outcome.text || (hasWrites ? 'Completed file writes cleanly.' : 'Worker finished.');
-
-              // Serialize OCC + Contract Guard validation + physical workspace merge via Merge Queue
-              await this.worktreeManager.enqueueMerge(baseDir, async () => {
-                const commitRes = this.completeWorkerTask(handle.taskId, summary, handle.txId);
-                if (commitRes.ok && diff.changedFiles.length > 0) {
-                  await this.worktreeManager.mergeIntoWorkspaceUnlocked(
-                    baseDir,
-                    wtDir,
-                    diff.changedFiles
-                  );
-                }
-              });
-            } finally {
-              await this.worktreeManager.cleanupWorktree(baseDir, wtDir);
-              const remaining = (this.pendingWorktreeOps.get(handle.runId) ?? 1) - 1;
-              if (remaining <= 0) {
-                this.pendingWorktreeOps.delete(handle.runId);
-              } else {
-                this.pendingWorktreeOps.set(handle.runId, remaining);
-              }
-              this.checkRunCompletion(handle.runId);
-            }
-          } else {
-            const tx = this.ledger.getTransaction(handle.txId);
-            const hasWrites = Boolean(tx && tx.writeSet.length > 0);
-            if (!hasWrites && !outcome.text && handle.tokensUsed === 0 && handle.turnsUsed === 0) {
-              throw new Error(
-                `Worker exited with 0 writes, 0 tokens, and empty output (raw=${outcome.rawPreview || 'empty'})`
-              );
-            }
-            const summary = outcome.text || (hasWrites ? 'Completed file writes cleanly.' : 'Worker finished.');
-            this.completeWorkerTask(handle.taskId, summary, handle.txId);
+          const tx = this.ledger.getTransaction(handle.txId);
+          const hasWrites = Boolean(tx?.writeSet.length);
+          if (!handle.worktreeDir && !hasWrites && !outcome.text && !handle.tokensUsed && !handle.turnsUsed) {
+            throw new Error(
+              `Worker exited with 0 writes, 0 tokens, and empty output (raw=${outcome.rawPreview || 'empty'})`
+            );
           }
+          const summary = outcome.text || (hasWrites ? 'Completed file writes cleanly.' : undefined);
+          await this.completeWorkerTask(handle.taskId, summary, handle.txId);
         }
         return;
       } catch (err) {
@@ -2198,7 +2200,7 @@ export class WorkerPoolScheduler {
     this.activeWorkers.delete(handle.taskId);
     this.taskToSession.delete(handle.taskId);
     this.sessionToTask.delete(handle.sessionId);
-    if (handle.worktreeDir && handle.baseRepoCwd) {
+    if (!handle.publishing && handle.worktreeDir && handle.baseRepoCwd) {
       const wtDir = handle.worktreeDir;
       const baseDir = handle.baseRepoCwd;
       handle.worktreeDir = undefined;

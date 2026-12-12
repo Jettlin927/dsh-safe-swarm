@@ -45,6 +45,7 @@
     "test": "npm run build && node --test \"lib/test/*.test.js\"",
     "test:mvcc": "npm run build && node --test lib/test/mvcc.test.js",
     "test:bridge": "npm run build && node --test lib/test/bridge.test.js",
+    "benchmark:concurrency": "npm run build && node lib/benchmarks/concurrency.js",
     "benchmark": "npm run build && node lib/benchmarks/run-ab-benchmark.js"
   },
   "dependencies": {},
@@ -61,6 +62,7 @@
     }
   },
   "devDependencies": {
+    "@deepseek-ai/schemastery": "^3.18.1",
     "@types/node": "^22.10.0",
     "typescript": "^5.7.2"
   },

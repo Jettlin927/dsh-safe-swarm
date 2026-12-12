@@ -12,7 +12,9 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
-  copyFileSync,
+  renameSync,
+  readFileSync,
+  writeFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -22,7 +24,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
-import { normalizePath } from '../store/ledger.js';
+import { normalizePath, sha256 } from '../store/ledger.js';
 import type { WriteOperation } from '../types.js';
 
 const execFileAsync = promisify(execFile);
@@ -41,6 +43,7 @@ export interface WorktreeAllocation {
 export interface WorktreeChangedFile {
   path: string;
   operation: WriteOperation;
+  newContentHash?: string;
 }
 
 export interface WorktreeDiffResult {
@@ -52,7 +55,7 @@ export interface WorktreeDiffResult {
 }
 
 export interface WorktreeMergeResult {
-  ok: true;
+  ok: boolean;
   mergedPaths: string[];
   deletedPaths: string[];
   skippedPaths: string[];
@@ -74,7 +77,7 @@ function isInsideRoot(rootDir: string, candidatePath: string): boolean {
   const resolvedCandidate = resolve(candidatePath);
   if (resolvedCandidate === resolvedRoot) return false;
   const rel = relative(resolvedRoot, resolvedCandidate);
-  return !rel.startsWith('..') && !isAbsolute(rel) && rel !== '';
+  return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel) && rel !== '';
 }
 
 async function runGit(
@@ -95,14 +98,77 @@ async function runGit(
   };
 }
 
+function replaceFile(path: string, bytes: Buffer | undefined, mode: number | undefined) {
+  if (!bytes) {
+    unlinkSync(path);
+    return;
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  const temp = join(dirname(path), `.swarm-${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temp, bytes, { flag: 'wx', mode });
+    renameSync(temp, path);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+interface WorktreeSnapshot {
+  repo: string;
+  head: string;
+  files: Map<string, string>;
+}
+
+function regularFile(root: string, path: string) {
+  const parts = path.split('/');
+  if (!isInsideRoot(root, resolve(root, path)) || path.includes('\\') ||
+      parts.some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) {
+    throw new Error(`Invalid worktree path: ${path}`);
+  }
+  let current = root;
+  for (const part of parts.slice(0, -1)) {
+    current = join(current, part);
+    const parent = lstatSync(current, { throwIfNoEntry: false });
+    if (parent && !parent.isDirectory()) throw new Error(`Invalid worktree parent: ${path}`);
+  }
+  const stat = lstatSync(join(root, path), { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) throw new Error(`Expected a regular file: ${path}`);
+  return stat;
+}
+
+async function snapshot(
+  root: string,
+  previous: Iterable<string>,
+  copyTo: string | undefined
+): Promise<Map<string, string>> {
+  const { stdout } = await runGit(root, [
+    'ls-files', '--cached', '--others', '--exclude-standard', '-z',
+  ], 32 * 1024 * 1024);
+  const files = new Map<string, string>();
+  const paths = new Set(previous);
+  for (const path of stdout.split('\0')) paths.add(path);
+  for (const path of paths) {
+    if (!path || path.startsWith('.dsh-swarm/')) continue;
+    const stat = regularFile(root, path);
+    if (!stat) continue;
+    const bytes = readFileSync(join(root, path));
+    files.set(path, sha256(bytes));
+    if (copyTo) {
+      const target = join(copyTo, path);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, bytes, { flag: 'wx', mode: stat.mode });
+    }
+  }
+  return files;
+}
+
 export class WorktreeIsolationManager {
   private readonly baseDir: string;
   /** Per-repo Promise-chain mutex for serializing OCC validation + workspace merges */
   private readonly mergeQueues = new Map<string, Promise<void>>();
   /** Per-repo Promise-chain mutex for serializing git worktree metadata mutations */
   private readonly gitMetaQueues = new Map<string, Promise<void>>();
-  /** Active worktrees tracked for cleanup on dispose (`worktreeDir -> baseRepoDir`) */
-  private readonly activeWorktrees = new Map<string, string>();
+  private readonly activeWorktrees = new Map<string, WorktreeSnapshot>();
 
   constructor(options?: WorktreeIsolationOptions) {
     this.baseDir = options?.baseDir ?? join(tmpdir(), 'dsh-safe-swarm-wt');
@@ -161,6 +227,8 @@ export class WorktreeIsolationManager {
       throw new Error(`Not a Git repository: ${resolvedRepo}`);
     }
 
+    const { stdout: prefix } = await runGit(resolvedRepo, ['rev-parse', '--show-prefix']);
+    if (prefix.trim()) throw new Error('Worktree isolation requires the repository root');
     const { stdout: headOut } = await runGit(resolvedRepo, ['rev-parse', '--verify', 'HEAD']);
     const baseHead = headOut.trim();
 
@@ -168,8 +236,17 @@ export class WorktreeIsolationManager {
     const dirName = `${sanitizeSegment(workerId)}-${sanitizeSegment(attemptId)}-${randomUUID().slice(0, 6)}`;
     const worktreeDir = join(this.baseDir, dirName);
 
-    await runGit(resolvedRepo, ['worktree', 'add', '--detach', worktreeDir, 'HEAD']);
-    this.activeWorktrees.set(resolve(worktreeDir), resolvedRepo);
+    await this.enqueueGitMeta(resolvedRepo, () =>
+      runGit(resolvedRepo, ['worktree', 'add', '--no-checkout', '--detach', worktreeDir, baseHead])
+    );
+    try {
+      await runGit(worktreeDir, ['read-tree', baseHead]);
+      const files = await this.enqueueMerge(resolvedRepo, () => snapshot(resolvedRepo, [], worktreeDir));
+      this.activeWorktrees.set(resolve(worktreeDir), { repo: resolvedRepo, head: baseHead, files });
+    } catch (error) {
+      await this.cleanupWorktree(resolvedRepo, worktreeDir);
+      throw error;
+    }
 
     return {
       worktreeDir,
@@ -184,73 +261,40 @@ export class WorktreeIsolationManager {
    * Inspect a worktree and return all created, modified, and deleted relative file paths + unified diff.
    */
   async collectDiffAndChangedFiles(worktreeDir: string): Promise<WorktreeDiffResult> {
-    const { stdout: statusOut } = await runGit(worktreeDir, [
-      '-c',
-      'core.quotepath=false',
-      'status',
-      '--porcelain=v1',
-      '-uall',
-    ]);
-
+    const base = this.activeWorktrees.get(resolve(worktreeDir));
+    if (!base) throw new Error('Worktree is no longer active');
+    const files = await snapshot(worktreeDir, base.files.keys(), undefined);
     const created: string[] = [];
     const modified: string[] = [];
     const deleted: string[] = [];
-    const changedMap = new Map<string, WriteOperation>();
-
-    const lines = statusOut.split(/\r?\n/);
-    for (const rawLine of lines) {
-      if (rawLine.length < 4) continue;
-      const xy = rawLine.slice(0, 2);
-      const rawPath = rawLine.slice(3).trim();
-      if (!rawPath) continue;
-
-      // Handle renames: `R  old/path -> new/path`
-      if (xy.includes('R') && rawPath.includes(' -> ')) {
-        const [oldRaw, newRaw] = rawPath.split(' -> ');
-        const oldNorm = normalizePath(oldRaw.trim());
-        const newNorm = normalizePath(newRaw.trim());
-        if (oldNorm) {
-          deleted.push(oldNorm);
-          changedMap.set(oldNorm, 'delete');
-        }
-        if (newNorm) {
-          created.push(newNorm);
-          changedMap.set(newNorm, 'create');
-        }
-        continue;
-      }
-
-      const normPath = normalizePath(rawPath);
-      if (!normPath) continue;
-
-      if (xy === '??' || xy[0] === 'A' || xy[1] === 'A') {
-        created.push(normPath);
-        changedMap.set(normPath, 'create');
-      } else if (xy[0] === 'D' || xy[1] === 'D') {
-        deleted.push(normPath);
-        changedMap.set(normPath, 'delete');
-      } else {
-        modified.push(normPath);
-        changedMap.set(normPath, 'modify');
-      }
+    const changedFiles: WorktreeChangedFile[] = [];
+    for (const [path, hash] of files) {
+      if (base.files.get(path) === hash) continue;
+      const operation = base.files.has(path) ? 'modify' : 'create';
+      (operation === 'modify' ? modified : created).push(path);
+      changedFiles.push({ path, operation });
+    }
+    for (const path of base.files.keys()) {
+      if (files.has(path)) continue;
+      deleted.push(path);
+      changedFiles.push({ path, operation: 'delete' });
     }
 
+    if (!changedFiles.length) return { created, modified, deleted, changedFiles, diff: '' };
     let diff = '';
     try {
       const { stdout: diffOut } = await runGit(worktreeDir, [
         '-c',
         'core.quotepath=false',
         'diff',
-        'HEAD',
+        base.head,
+        '--',
+        ...changedFiles.map(file => `:(literal)${file.path}`),
       ]);
       diff = diffOut.length > MAX_DIFF_BYTES ? diffOut.slice(0, MAX_DIFF_BYTES) : diffOut;
     } catch {
       diff = '';
     }
-
-    const changedFiles: WorktreeChangedFile[] = Array.from(changedMap.entries()).map(
-      ([path, operation]) => ({ path, operation })
-    );
 
     return {
       created,
@@ -312,90 +356,89 @@ export class WorktreeIsolationManager {
     worktreeDir: string,
     changedFiles?: Array<WorktreeChangedFile | string>
   ): Promise<WorktreeMergeResult> {
-    const resolvedCwd = resolve(cwd);
-    const resolvedWt = resolve(worktreeDir);
+    const files = changedFiles ?? (await this.collectDiffAndChangedFiles(worktreeDir)).changedFiles;
+    return this.publish(cwd, worktreeDir, files, []);
+  }
 
-    let entries: WorktreeChangedFile[];
-    if (changedFiles === undefined) {
-      const collected = await this.collectDiffAndChangedFiles(resolvedWt);
-      entries = collected.changedFiles;
-    } else {
-      entries = changedFiles.map((item) => {
-        if (typeof item === 'string') {
-          const norm = normalizePath(item);
-          const srcPath = resolve(resolvedWt, norm);
-          const op: WriteOperation = existsSync(srcPath) ? 'modify' : 'delete';
-          return { path: norm, operation: op };
-        }
-        return { path: normalizePath(item.path), operation: item.operation };
-      });
-    }
-
-    const mergedPaths: string[] = [];
-    const deletedPaths: string[] = [];
+  publish(
+    cwd: string,
+    worktreeDir: string,
+    files: Array<WorktreeChangedFile | string>,
+    reads: string[]
+  ): WorktreeMergeResult {
+    const base = this.activeWorktrees.get(resolve(worktreeDir));
+    if (!base || base.repo !== resolve(cwd)) throw new Error('Inactive or mismatched worktree');
+    const changes = new Map(files.map(file => [
+      normalizePath(typeof file === 'string' ? file : file.path),
+      typeof file === 'string' ? undefined : file,
+    ]));
     const skippedPaths: string[] = [];
+    const plan: Array<{
+      path: string;
+      before?: Buffer;
+      after?: Buffer;
+      oldMode?: number;
+      newMode?: number;
+    }> = [];
 
-    for (const entry of entries) {
-      if (!entry.path || entry.path === '.git' || entry.path.startsWith('.git/')) {
-        skippedPaths.push(entry.path);
-        continue;
-      }
-
-      const srcAbs = resolve(resolvedWt, entry.path);
-      const dstAbs = resolve(resolvedCwd, entry.path);
-
-      if (!isInsideRoot(resolvedWt, srcAbs) || !isInsideRoot(resolvedCwd, dstAbs)) {
-        skippedPaths.push(entry.path);
-        continue;
-      }
-
-      if (entry.operation === 'delete') {
-        if (existsSync(dstAbs)) {
-          try {
-            const st = lstatSync(dstAbs);
-            if (!st.isSymbolicLink() && st.isFile()) {
-              unlinkSync(dstAbs);
-              deletedPaths.push(entry.path);
-            } else {
-              skippedPaths.push(entry.path);
-            }
-          } catch {
-            skippedPaths.push(entry.path);
-          }
-        } else {
-          deletedPaths.push(entry.path);
-        }
-        continue;
-      }
-
-      if (!existsSync(srcAbs)) {
-        skippedPaths.push(entry.path);
-        continue;
-      }
-
+    for (const path of new Set([...changes.keys(), ...reads])) {
       try {
-        const srcStat = lstatSync(srcAbs);
-        if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
-          skippedPaths.push(entry.path);
+        const dest = regularFile(base.repo, path);
+        const before = dest && readFileSync(join(base.repo, path));
+        if ((before && sha256(before)) !== base.files.get(path)) {
+          skippedPaths.push(path);
           continue;
         }
-        const parentDir = dirname(dstAbs);
-        if (parentDir !== resolvedCwd && !parentDir.startsWith(resolvedCwd + sep)) {
-          skippedPaths.push(entry.path);
+        if (!changes.has(path)) continue;
+        const source = regularFile(worktreeDir, path);
+        const entry = changes.get(path);
+        if ((entry && (entry.operation === 'delete') !== !source) || (!source && !dest)) {
+          skippedPaths.push(path);
           continue;
         }
-        mkdirSync(parentDir, { recursive: true });
-        copyFileSync(srcAbs, dstAbs);
-        mergedPaths.push(entry.path);
+        const after = source && readFileSync(join(worktreeDir, path));
+        if (entry?.newContentHash && (!after || sha256(after) !== entry.newContentHash)) {
+          skippedPaths.push(path);
+          continue;
+        }
+        plan.push({ path, before, after, oldMode: dest?.mode, newMode: source?.mode });
       } catch {
-        skippedPaths.push(entry.path);
+        skippedPaths.push(path);
       }
     }
 
+    if (!skippedPaths.length) {
+      const applied: typeof plan = [];
+      for (const change of plan) {
+        try {
+          const dest = join(base.repo, change.path);
+          const current = regularFile(base.repo, change.path);
+          if (current ? !change.before?.equals(readFileSync(dest)) : change.before) {
+            throw new Error(`Workspace changed during merge: ${change.path}`);
+          }
+          replaceFile(dest, change.after, change.newMode);
+          applied.push(change);
+        } catch {
+          skippedPaths.push(change.path);
+          for (const prior of applied.reverse()) {
+            const dest = join(base.repo, prior.path);
+            const current = regularFile(base.repo, prior.path);
+            if (current ? !prior.after?.equals(readFileSync(dest)) : prior.after) {
+              skippedPaths.push(prior.path);
+              continue;
+            }
+            replaceFile(dest, prior.before, prior.oldMode);
+          }
+          break;
+        }
+      }
+    }
+
+    const ok = skippedPaths.length === 0;
     return {
-      ok: true,
-      mergedPaths,
-      deletedPaths,
+      ok,
+      mergedPaths: ok ? plan.filter(c => c.after).map(c => c.path) : [],
+      deletedPaths: ok ? plan.filter(c => !c.after).map(c => c.path) : [],
       skippedPaths,
       queueWaitMs: 0,
     };
@@ -443,7 +486,7 @@ export class WorktreeIsolationManager {
     const entries = Array.from(this.activeWorktrees.entries());
     this.activeWorktrees.clear();
     await Promise.all(
-      entries.map(([wtDir, repoDir]) => this.cleanupWorktree(repoDir, wtDir))
+      entries.map(([wtDir, base]) => this.cleanupWorktree(base.repo, wtDir))
     );
   }
 
