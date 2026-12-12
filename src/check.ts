@@ -21,10 +21,11 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 function inspect(root: string) {
-  const dir = realpathSync(root);
-  const top = realpathSync(git(dir, 'rev-parse', '--show-toplevel').trimEnd());
-  if (dir !== top) throw new Error(`请指定工作树根目录 ${top}`);
-  const common = realpathSync(resolve(dir, git(dir, 'rev-parse', '--git-common-dir').trimEnd()));
+  const dir = realpathSync.native(root);
+  if (git(dir, 'rev-parse', '--show-prefix').trimEnd()) {
+    throw new Error(`请指定工作树根目录 ${git(dir, 'rev-parse', '--show-toplevel').trimEnd()}`);
+  }
+  const common = realpathSync.native(resolve(dir, git(dir, 'rev-parse', '--git-common-dir').trimEnd()));
   const head = git(dir, 'rev-parse', '--verify', 'HEAD').trim();
   return { dir, common, head };
 }

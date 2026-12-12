@@ -326,7 +326,8 @@ test('CLI distinguishes identical edits, divergent bytes and delete-vs-edit, rej
   const { worktreeDir: right } = await manager.allocateWorktree(repo, 'next', '1');
   for (const dir of [left, right]) writeFileSync(join(dir, 'shared.bin'), Buffer.from([0, 255]));
   git(left, 'add', 'shared.bin');
-  const clean = check(repo, left, right);
+  const primary = process.platform === 'win32' ? repo.toUpperCase() : repo;
+  const clean = check(primary, left, right);
   assert.equal(clean.code, 0);
   assert.equal(clean.report.typescript, 'no-ts-changes');
   assert.deepEqual(clean.report.conflicts, []);
