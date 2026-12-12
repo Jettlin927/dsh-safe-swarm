@@ -111,10 +111,11 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
-  for await (const chunk of req) {
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
     totalBytes += buf.length;
     if (totalBytes > MAX_JSON_BODY_BYTES) {
+      req.resume();
       throw new PayloadTooLargeError();
     }
     chunks.push(buf);

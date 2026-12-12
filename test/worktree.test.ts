@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { checkTypeScriptChanges, createSafeSwarmRuntime, OccEngine, SwarmLedger, sha256 } from '../src/index.js';
 import { LocalHost } from '../benchmarks/local-host.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -269,4 +270,83 @@ test('cleanup ignores unowned directories and worktrees belonging to another rep
   await manager.cleanupWorktree(repo, worktreeDir);
   assert.equal(manager.getActiveWorktreeCount(), 0);
   assert.equal(existsSync(worktreeDir), false);
+});
+
+const cli = fileURLToPath(new URL('../src/check.js', import.meta.url));
+
+function check(main: string, ...worktrees: string[]) {
+  const result = spawnSync(process.execPath, [cli, 'check', main, ...worktrees], {
+    windowsHide: true, encoding: 'utf8', timeout: 30_000,
+  });
+  assert.equal(result.stderr, '', result.stderr);
+  return { code: result.status, report: JSON.parse(result.stdout) };
+}
+
+test('CLI catches a type regression only present in the combined worker changes without modifying Git state', async t => {
+  const { repo, manager, git } = repository(t);
+  writeFileSync(join(repo, 'tsconfig.json'), JSON.stringify({
+    compilerOptions: { strict: true, skipLibCheck: true, types: [] },
+    include: ['**/*.ts'],
+  }));
+  writeFileSync(join(repo, 'api.ts'), 'export const format = (id: number) => String(id);');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'base');
+  const { worktreeDir: left } = await manager.allocateWorktree(repo, 'producer', '1');
+  const { worktreeDir: right } = await manager.allocateWorktree(repo, 'consumer', '1');
+  writeFileSync(join(left, 'api.ts'), 'export const format = (id: string) => id;');
+  git(left, 'commit', '-qam', 'worker commit');
+  mkdirSync(join(right, '新 模块'));
+  writeFileSync(join(right, '新 模块/use.ts'), "import {format} from '../api';\nexport const text = format(3);");
+  writeFileSync(join(repo, 'input.txt'), 'local staged');
+  git(repo, 'add', 'input.txt');
+  writeFileSync(join(repo, 'input.txt'), 'local unstaged');
+
+  const state = () => [repo, left, right].map(dir => [
+    git(dir, 'rev-parse', 'HEAD'), git(dir, 'status', '--porcelain', '-z'),
+    git(dir, 'diff', 'HEAD'), git(dir, 'diff', '--cached'),
+  ]);
+  const before = state();
+  assert.equal(check(repo, left).code, 0);
+  assert.equal(check(repo, right).code, 0);
+  const { code, report } = check(repo, left, right);
+  assert.equal(code, 1);
+  assert.equal(report.typescript, 'checked');
+  assert.equal(report.conflicts.length, 1);
+  assert.equal(report.conflicts[0].path, '新 模块/use.ts');
+  assert.match(report.conflicts[0].message, /TS2345/);
+  assert.deepEqual(state(), before);
+  assert.equal(readFileSync(join(repo, 'input.txt'), 'utf8'), 'local unstaged');
+  assert.equal(git(repo, 'show', ':input.txt'), 'local staged');
+  assert.equal(existsSync(join(repo, '新 模块/use.ts')), false);
+});
+
+test('CLI distinguishes identical edits, divergent bytes and delete-vs-edit, rejecting unrelated repos', async t => {
+  const { repo, manager, git } = repository(t);
+  const { worktreeDir: left } = await manager.allocateWorktree(repo, 'first', '1');
+  const { worktreeDir: right } = await manager.allocateWorktree(repo, 'next', '1');
+  for (const dir of [left, right]) writeFileSync(join(dir, 'shared.bin'), Buffer.from([0, 255]));
+  git(left, 'add', 'shared.bin');
+  const clean = check(repo, left, right);
+  assert.equal(clean.code, 0);
+  assert.equal(clean.report.typescript, 'no-ts-changes');
+  assert.deepEqual(clean.report.conflicts, []);
+  writeFileSync(join(right, 'shared.bin'), Buffer.from([0, 128]));
+  unlinkSync(join(left, 'remove.txt'));
+  writeFileSync(join(repo, 'remove.txt'), 'changed in primary');
+  const conflict = check(repo, left, right);
+  assert.equal(conflict.code, 1);
+  assert.equal(conflict.report.typescript, 'blocked-by-conflicts');
+  assert.deepEqual(conflict.report.conflicts.map((item: { path: string }) => item.path).sort(), [
+    'remove.txt', 'shared.bin',
+  ]);
+  assert.equal(readFileSync(join(repo, 'remove.txt'), 'utf8'), 'changed in primary');
+  assert.equal(existsSync(join(repo, 'shared.bin')), false);
+  const other = repository(t);
+  for (const candidate of [other.repo, repo]) {
+    const result = spawnSync(process.execPath, [cli, 'check', repo, candidate], {
+      encoding: 'utf8', windowsHide: true,
+    });
+    assert.equal(result.status, 2);
+    assert.equal(JSON.parse(result.stderr).ok, false);
+  }
 });

@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer, request } from 'node:http';
+import { test } from 'node:test';
+import { LocalHost } from '../benchmarks/local-host.js';
+import { createSafeSwarmRuntime } from '../src/index.js';
+
+test('oversized streaming request receives JSON 413 before the client finishes uploading', async t => {
+  const runtime = createSafeSwarmRuntime(new LocalHost(async () => ({})), { inMemoryOnly: true });
+  const server = createServer((req, res) => void runtime.httpRoutes.handleRequest(req, res));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    runtime.dispose();
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const url = `http://127.0.0.1:${address.port}/dsh-safe-swarm/api/config`;
+  const large = await fetch(url, { method: 'POST', body: JSON.stringify({ notes: 'x'.repeat(524_288) }) });
+  assert.equal(large.status, 413);
+  assert.equal((await large.json()).ok, false);
+  const upload = request(url, { method: 'POST', signal: AbortSignal.timeout(5000) });
+  const response = once(upload, 'response');
+  upload.write(Buffer.alloc(270_000, 32));
+  const [res] = await response;
+  upload.end();
+  let data = '';
+  for await (const chunk of res) data += chunk;
+  assert.equal(res.statusCode, 413);
+  assert.equal(JSON.parse(data).ok, false);
+  const next = request(url, { method: 'POST', signal: AbortSignal.timeout(5000) });
+  const completed = once(next, 'response');
+  next.end('{"maxConcurrency":2}');
+  const [updated] = await completed;
+  let result = '';
+  for await (const chunk of updated) result += chunk;
+  assert.equal(updated.statusCode, 200);
+  assert.equal(JSON.parse(result).config.maxConcurrency, 2);
+  assert.equal(next.reusedSocket, true);
+});

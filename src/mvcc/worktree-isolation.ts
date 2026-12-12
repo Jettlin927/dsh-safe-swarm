@@ -119,7 +119,7 @@ interface WorktreeSnapshot {
   files: Map<string, string>;
 }
 
-function regularFile(root: string, path: string) {
+export function regularFile(root: string, path: string) {
   const parts = path.split('/');
   if (!isInsideRoot(root, resolve(root, path)) || path.includes('\\') ||
       parts.some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) {

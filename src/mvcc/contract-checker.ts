@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, posix, relative, resolve } from 'node:path';
 import type * as tsTypes from 'typescript';
@@ -81,12 +82,26 @@ export function checkTypeScriptChanges(
   worktree: string,
   writes: WriteEntry[],
 ): ConflictDetail[] {
-  if (!writes.some(w => detectLanguage(w.path) === 'ts')) return [];
-  const ts = getTsCompiler();
+  return compareTypeScriptProject(root, writes.map(({ path, operation }) => ({
+    path, operation, worktree,
+  }))).conflicts;
+}
+
+export type ProjectChange = Pick<WriteEntry, 'path' | 'operation'> & { worktree: string };
+
+export function compareTypeScriptProject(root: string, writes: ProjectChange[]): {
+  typescript: 'checked' | 'no-ts-changes' | 'no-tsconfig' | 'compiler-unavailable' | 'invalid-tsconfig';
+  conflicts: ConflictDetail[];
+} {
+  if (!writes.some(w => detectLanguage(w.path) === 'ts')) {
+    return { typescript: 'no-ts-changes', conflicts: [] };
+  }
   const configFile = resolve(root, 'tsconfig.json');
-  if (!ts?.sys.fileExists(configFile)) return [];
+  if (!existsSync(configFile)) return { typescript: 'no-tsconfig', conflicts: [] };
+  const ts = getTsCompiler();
+  if (!ts) return { typescript: 'compiler-unavailable', conflicts: [] };
   const config = ts.readConfigFile(configFile, ts.sys.readFile);
-  if (config.error) return [];
+  if (config.error) return { typescript: 'invalid-tsconfig', conflicts: [] };
 
   const key = (file: string) => {
     const full = resolve(root, file);
@@ -94,10 +109,12 @@ export function checkTypeScriptChanges(
   };
   const changes = new Map<string, string | undefined>();
   const directories = new Set<string>();
+  const additions = new Set<string>();
   for (const write of writes) {
     const path = key(write.path);
-    changes.set(path, write.operation === 'delete' ? undefined : resolve(worktree, write.path));
+    changes.set(path, write.operation === 'delete' ? undefined : resolve(write.worktree, write.path));
     if (write.operation !== 'create') continue;
+    additions.add(write.worktree);
     for (let dir = dirname(path); dir !== key(root) && dir !== dirname(dir); dir = dirname(dir)) {
       directories.add(dir);
     }
@@ -108,11 +125,13 @@ export function checkTypeScriptChanges(
       ...ts.sys,
       readDirectory(dir, ext, excluded, included, depth) {
         const files = ts.sys.readDirectory(dir, ext, excluded, included, depth);
-        if (!proposed || !writes.some(w => w.operation === 'create')) return files;
-        const other = resolve(worktree, relative(root, dir));
-        const added = ts.sys.readDirectory(other, ext, excluded, included, depth)
-          .map(file => resolve(root, relative(worktree, file)))
-          .filter(file => changes.has(key(file)));
+        if (!proposed || !additions.size) return files;
+        const added = [...additions].flatMap(worktree => {
+          const other = resolve(worktree, relative(root, dir));
+          return ts.sys.readDirectory(other, ext, excluded, included, depth)
+            .map(file => resolve(root, relative(worktree, file)))
+            .filter(file => changes.has(key(file)));
+        });
         return [...new Set([...files, ...added])];
       },
     }, root, { noEmit: true }, configFile);
@@ -154,7 +173,7 @@ export function checkTypeScriptChanges(
     if (count) existing.set(item.key, count - 1);
     else conflicts.push({ kind: 'signature_contract_break', path: item.path, message: item.message });
   }
-  return conflicts;
+  return { typescript: 'checked', conflicts };
 }
 
 export interface ExportBreakingChange {
