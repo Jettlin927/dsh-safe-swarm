@@ -421,7 +421,7 @@ export class OccEngine {
         }
       }
 
-      if (write.newContent !== undefined) {
+      if (options?.enableStrictContractCheck !== false && write.newContent !== undefined) {
         const newContract = extractFileContract(write.path, write.newContent);
 
         // Same-file config key deletion guard (deep "coffee not thrown away")

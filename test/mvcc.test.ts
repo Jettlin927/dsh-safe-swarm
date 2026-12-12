@@ -869,6 +869,26 @@ export * from './types.js';
     }
   });
 
+  it('resolves the module of each named alias and namespace call independently', () => {
+    const local = extractFileContract('src/local.ts', 'export function load(path: string) {}');
+    const remote = extractFileContract('src/remote.ts', 'export function load(url: string, id: number) {}');
+    const source = [
+      "import { load as readFile } from './local';",
+      "import { load as download } from './remote';",
+      "import * as api from './remote';",
+      "readFile('file');",
+      "download('url', 2);",
+    ];
+    const valid = extractFileContract('src/client.ts', source.join('\n'));
+    assert.deepEqual(detectCrossFileCallConflicts(valid, local), []);
+    assert.deepEqual(detectCrossFileCallConflicts(valid, remote), []);
+    const invalid = extractFileContract('src/client.ts', [...source, "api.load('url');"].join('\n'));
+    assert.deepEqual(detectCrossFileCallConflicts(invalid, local), []);
+    assert.deepEqual(detectCrossFileCallConflicts(invalid, remote).map(c => c.line), [6]);
+    const nsOnly = extractFileContract('src/client.ts', "import * as api from './remote'; api.load();");
+    assert.equal(detectCrossFileCallConflicts(nsOnly, remote).length, 1);
+  });
+
   it('v0.2.1: WorktreeIsolationManager creates 2 concurrent detached worktrees, serializes Merge Queue, and cleans up cleanly', async () => {
     const repoDir = mkdtempSync(join(tmpdir(), 'dsh-safe-swarm-git-repo-'));
     const nonGitDir = mkdtempSync(join(tmpdir(), 'dsh-safe-swarm-nongit-'));

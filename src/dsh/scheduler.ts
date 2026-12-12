@@ -22,6 +22,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { StaleTransactionError, type OccEngine } from '../mvcc/occ-engine.js';
+import { checkTypeScriptChanges } from '../mvcc/contract-checker.js';
 import { WorktreeIsolationManager } from '../mvcc/worktree-isolation.js';
 import { StaleAttemptError, type SwarmLedger } from '../store/ledger.js';
 import type {
@@ -401,6 +402,7 @@ export class WorkerPoolScheduler {
   private maxWorkerTurns: number;
   private maxWorkerTokens: number;
   private enableDiskRollback: boolean;
+  private enableStrictContractCheck: boolean;
   private isolationMode: IsolationMode;
   private maxDepth: number;
   private maxAttemptSeconds: number;
@@ -429,6 +431,7 @@ export class WorkerPoolScheduler {
     this.maxWorkerTurns = config?.maxWorkerTurns ?? 12;
     this.maxWorkerTokens = config?.maxWorkerTokens ?? 32_000;
     this.enableDiskRollback = config?.enableDiskRollback ?? true;
+    this.enableStrictContractCheck = config?.enableStrictContractCheck ?? true;
     this.isolationMode = config?.isolationMode === 'worktree' ? 'worktree' : 'mvcc';
     this.maxDepth = Math.max(1, Math.min(2, Math.floor(config?.maxDepth ?? 1)));
     this.maxAttemptSeconds = config?.maxAttemptSeconds ?? 300;
@@ -748,6 +751,9 @@ export class WorkerPoolScheduler {
     if (typeof patch.maxWorkerTokens === 'number' && patch.maxWorkerTokens >= 1000) {
       this.maxWorkerTokens = Math.min(500_000, Math.floor(patch.maxWorkerTokens));
     }
+    if (typeof patch.enableStrictContractCheck === 'boolean') {
+      this.enableStrictContractCheck = patch.enableStrictContractCheck;
+    }
     if (typeof patch.enableDiskRollback === 'boolean') {
       this.enableDiskRollback = patch.enableDiskRollback;
     }
@@ -1040,6 +1046,10 @@ export class WorkerPoolScheduler {
           });
         }
         return this.commitWorker(handle, summary, current => {
+          if (this.enableStrictContractCheck) {
+            const errors = checkTypeScriptChanges(baseRepoCwd, worktreeDir, current.writeSet);
+            if (errors.length) return errors;
+          }
           const result = this.worktreeManager.publish(
             baseRepoCwd, worktreeDir, current.writeSet, current.readSet.map(read => read.path)
           );
@@ -1096,6 +1106,7 @@ export class WorkerPoolScheduler {
       commitResult = this.occ.validateAndCommit(handle.txId, {
         cwd: handle.cwd,
         publish,
+        enableStrictContractCheck: this.enableStrictContractCheck,
         enableDiskRollback: !publish && this.enableDiskRollback,
         hasNonEmptyOutput: Boolean(summary && summary.trim().length > 0),
       });

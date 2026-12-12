@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -120,4 +120,22 @@ export async function runConcurrencyBenchmark(workers: number) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const results = await runConcurrencyBenchmark(Number(process.argv[2] ?? 4));
   console.log(JSON.stringify({ node: process.version, platform: process.platform, results }, null, 2));
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    const rows = results.map(r =>
+      `| ${r.layout} | ${r.mode} | ${r.retained}/${r.workers} | ${r.attempts} | ${r.conflicts} | ${r.duplicates} | ${r.elapsedMs} |`
+    );
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+      `### Concurrent file updates on ${process.platform}, Node ${process.version}`,
+      'Local Node processes read before the first parallel write. Final files are checked for each task ID.',
+      '',
+      '| Files | Mode | Updates retained | Attempts | Conflicts detected | Duplicates | Elapsed (ms) |',
+      '| --- | --- | ---: | ---: | ---: | ---: | ---: |',
+      ...rows, '',
+      `Reproduce with \`npm run benchmark:concurrency -- ${results[0].workers}\`.`,
+      '',
+    ].join('\n'));
+  }
+  if (results.some(r => r.duplicates || (r.missing.length && !(r.mode === 'parallel' && r.layout === 'shared')))) {
+    process.exitCode = 1;
+  }
 }

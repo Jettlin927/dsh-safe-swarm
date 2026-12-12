@@ -27,7 +27,7 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: npm run typecheck
       - run: npm test
-      - run: node lib/benchmarks/concurrency.js 4 > results.json
+      - run: node lib/benchmarks/concurrency.js 8 > results.json
       - uses: actions/upload-artifact@v4
         with:
           name: concurrency-${{ matrix.os }}

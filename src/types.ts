@@ -102,6 +102,7 @@ export interface SymbolSignature {
 
 export interface SymbolCallSite {
   callee: string;
+  specifier?: string;
   argCount: number;
   awaited: boolean;
   line: number;
@@ -354,6 +355,7 @@ export interface OrphanRecoveryResult {
 }
 
 export interface CommitValidationOptions {
+  enableStrictContractCheck?: boolean;
   publish?: (tx: WorkerTransaction) => ConflictDetail[];
   cwd?: string;
   enableDiskRollback?: boolean;

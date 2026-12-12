@@ -171,7 +171,7 @@ export class WorktreeIsolationManager {
   private readonly activeWorktrees = new Map<string, WorktreeSnapshot>();
 
   constructor(options?: WorktreeIsolationOptions) {
-    this.baseDir = options?.baseDir ?? join(tmpdir(), 'dsh-safe-swarm-wt');
+    this.baseDir = resolve(options?.baseDir ?? join(tmpdir(), 'dsh-safe-swarm-wt'));
   }
 
   private async enqueueGitMeta<T>(cwd: string, fn: () => Promise<T>): Promise<T> {
@@ -244,7 +244,7 @@ export class WorktreeIsolationManager {
       const files = await this.enqueueMerge(resolvedRepo, () => snapshot(resolvedRepo, [], worktreeDir));
       this.activeWorktrees.set(resolve(worktreeDir), { repo: resolvedRepo, head: baseHead, files });
     } catch (error) {
-      await this.cleanupWorktree(resolvedRepo, worktreeDir);
+      await this.removeAllocatedWorktree(resolvedRepo, worktreeDir);
       throw error;
     }
 
@@ -450,31 +450,19 @@ export class WorktreeIsolationManager {
   async cleanupWorktree(cwd: string, worktreeDir: string): Promise<void> {
     const resolvedCwd = resolve(cwd);
     const resolvedWt = resolve(worktreeDir);
+    if (this.activeWorktrees.get(resolvedWt)?.repo !== resolvedCwd) return;
     this.activeWorktrees.delete(resolvedWt);
+    await this.removeAllocatedWorktree(resolvedCwd, resolvedWt);
+  }
 
+  private async removeAllocatedWorktree(resolvedCwd: string, resolvedWt: string): Promise<void> {
+    if (!isInsideRoot(this.baseDir, resolvedWt)) throw new Error('Invalid worktree cleanup path');
     await this.enqueueGitMeta(resolvedCwd, async () => {
-      let removedByGit = false;
       try {
         await runGit(resolvedCwd, ['worktree', 'remove', '--force', resolvedWt]);
-        removedByGit = true;
       } catch {
-        // Fall through to rmSync + prune
-      }
-
-      if (existsSync(resolvedWt)) {
-        try {
-          rmSync(resolvedWt, { recursive: true, force: true });
-        } catch {
-          // Ignore best-effort directory cleanup errors
-        }
-      }
-
-      if (!removedByGit) {
-        try {
-          await runGit(resolvedCwd, ['worktree', 'prune']);
-        } catch {
-          // Ignore prune errors during teardown
-        }
+        rmSync(resolvedWt, { recursive: true, force: true, maxRetries: 3 });
+        await runGit(resolvedCwd, ['worktree', 'remove', '--force', resolvedWt]).catch(() => undefined);
       }
     });
   }
@@ -484,7 +472,6 @@ export class WorktreeIsolationManager {
    */
   async cleanupAll(): Promise<void> {
     const entries = Array.from(this.activeWorktrees.entries());
-    this.activeWorktrees.clear();
     await Promise.all(
       entries.map(([wtDir, base]) => this.cleanupWorktree(base.repo, wtDir))
     );

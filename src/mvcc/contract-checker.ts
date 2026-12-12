@@ -1,9 +1,11 @@
 import { createRequire } from 'node:module';
-import { posix } from 'node:path';
+import { dirname, posix, relative, resolve } from 'node:path';
 import type * as tsTypes from 'typescript';
 import { normalizePath, sha256 } from '../store/ledger.js';
 import type {
   ConfigKeyEntry,
+  ConflictDetail,
+  WriteEntry,
   ContractLanguage,
   FileContract,
   SymbolCallSite,
@@ -72,6 +74,87 @@ export async function loadTypeScriptAstExtractor(): Promise<boolean> {
  */
 export function isTypeScriptAstAvailable(): boolean {
   return getTsCompiler() !== null;
+}
+
+export function checkTypeScriptChanges(
+  root: string,
+  worktree: string,
+  writes: WriteEntry[],
+): ConflictDetail[] {
+  if (!writes.some(w => detectLanguage(w.path) === 'ts')) return [];
+  const ts = getTsCompiler();
+  const configFile = resolve(root, 'tsconfig.json');
+  if (!ts?.sys.fileExists(configFile)) return [];
+  const config = ts.readConfigFile(configFile, ts.sys.readFile);
+  if (config.error) return [];
+
+  const key = (file: string) => {
+    const full = resolve(root, file);
+    return ts.sys.useCaseSensitiveFileNames ? full : full.toLowerCase();
+  };
+  const changes = new Map<string, string | undefined>();
+  const directories = new Set<string>();
+  for (const write of writes) {
+    const path = key(write.path);
+    changes.set(path, write.operation === 'delete' ? undefined : resolve(worktree, write.path));
+    if (write.operation !== 'create') continue;
+    for (let dir = dirname(path); dir !== key(root) && dir !== dirname(dir); dir = dirname(dir)) {
+      directories.add(dir);
+    }
+  }
+
+  const diagnostics = (proposed: boolean) => {
+    const parsed = ts.parseJsonConfigFileContent(config.config, {
+      ...ts.sys,
+      readDirectory(dir, ext, excluded, included, depth) {
+        const files = ts.sys.readDirectory(dir, ext, excluded, included, depth);
+        if (!proposed || !writes.some(w => w.operation === 'create')) return files;
+        const other = resolve(worktree, relative(root, dir));
+        const added = ts.sys.readDirectory(other, ext, excluded, included, depth)
+          .map(file => resolve(root, relative(worktree, file)))
+          .filter(file => changes.has(key(file)));
+        return [...new Set([...files, ...added])];
+      },
+    }, root, { noEmit: true }, configFile);
+    const host = ts.createCompilerHost(parsed.options);
+    host.getCurrentDirectory = () => root;
+    const removed = (file: string) => proposed && changes.has(key(file)) && !changes.get(key(file));
+    if (proposed) {
+      host.fileExists = file => changes.has(key(file)) ? !removed(file) : ts.sys.fileExists(file);
+      host.readFile = file => removed(file) ? undefined : ts.sys.readFile(changes.get(key(file)) ?? file);
+      host.directoryExists = dir => directories.has(key(dir)) || ts.sys.directoryExists(dir);
+    }
+    const program = ts.createProgram({
+      rootNames: parsed.fileNames.filter(file => !removed(file)),
+      options: parsed.options, projectReferences: parsed.projectReferences, host,
+    });
+    return [...program.getSyntacticDiagnostics(), ...program.getSemanticDiagnostics()]
+      .filter(d => d.category === ts.DiagnosticCategory.Error && d.file)
+      .map(d => {
+        const file = d.file!;
+        const path = normalizePath(relative(root, file.fileName));
+        const start = d.start ?? 0;
+        const position = file.getLineAndCharacterOfPosition(start);
+        const message = ts.flattenDiagnosticMessageText(d.messageText, '\n');
+        const text = file.text.slice(start, start + (d.length ?? 0));
+        return {
+          key: JSON.stringify([path, d.code, message, text]),
+          path,
+          message: path + ':' + (position.line + 1) + ':' + (position.character + 1) + ' TS' + d.code + ' ' + message,
+        };
+      });
+  };
+
+  // Count identical diagnostics independently and tolerate line shifts in pre-existing errors.
+  const existing = new Map<string, number>();
+  for (const item of diagnostics(false)) existing.set(item.key, (existing.get(item.key) ?? 0) + 1);
+  const conflicts: ConflictDetail[] = [];
+  for (const item of diagnostics(true)) {
+    const count = existing.get(item.key) ?? 0;
+    if (count) existing.set(item.key, count - 1);
+    else conflicts.push({ kind: 'signature_contract_break', path: item.path, message: item.message });
+  }
+  return conflicts;
 }
 
 export interface ExportBreakingChange {
@@ -779,7 +862,7 @@ function extractTsJsImports(cleanSource: string): {
 
 function extractCallSites(
   cleanSource: string,
-  trackedSymbols: Set<string>,
+  trackedSymbols: Map<string, { specifier: string; importedName: string }>,
   namespaceAliases: Map<string, string>,
 ): SymbolCallSite[] {
   const sites: SymbolCallSite[] = [];
@@ -799,9 +882,9 @@ function extractCallSites(
       continue;
     }
 
-    const isTrackedDirect = !ns && trackedSymbols.has(callee);
-    const isTrackedNs = Boolean(ns && namespaceAliases.has(ns));
-    if (!isTrackedDirect && !isTrackedNs) continue;
+    const direct = ns ? undefined : trackedSymbols.get(callee);
+    const specifier = ns ? namespaceAliases.get(ns) : direct?.specifier;
+    if (!specifier) continue;
 
     const openParenIdx = m.index + m[0].length - 1;
     const paren = extractBalancedParens(cleanSource, openParenIdx);
@@ -810,7 +893,8 @@ function extractCallSites(
     const args = splitTopLevelCommas(paren.content);
     const line = cleanSource.slice(0, m.index).split('\n').length;
     sites.push({
-      callee,
+      callee: direct?.importedName ?? callee,
+      specifier,
       argCount: args.length,
       awaited,
       line,
@@ -1268,10 +1352,12 @@ function extractTsJsContractWithAst(
     const visit = (node: tsTypes.Node): void => {
       if (ts.isCallExpression(node)) {
         let calleeName: string | undefined;
+        let specifier: string | undefined;
         if (ts.isIdentifier(node.expression)) {
           const aliasInfo = localAliasToImported.get(node.expression.text);
           if (aliasInfo) {
             calleeName = aliasInfo.importedName;
+            specifier = aliasInfo.specifier;
           }
         } else if (
           ts.isPropertyAccessExpression(node.expression) &&
@@ -1279,12 +1365,14 @@ function extractTsJsContractWithAst(
           namespaceAliases.has(node.expression.expression.text)
         ) {
           calleeName = node.expression.name.text;
+          specifier = namespaceAliases.get(node.expression.expression.text);
         }
 
         if (calleeName) {
           const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
           callSites.push({
             callee: calleeName,
+            specifier,
             argCount: node.arguments.length,
             awaited: isAwaitedCall(node),
             line: pos.line + 1,
@@ -1324,8 +1412,7 @@ export function extractFileContract(filePath: string, content: string): FileCont
     const clean = stripJsComments(content);
     const exports = extractTsJsExports(clean);
     const { imports, localAliasToImported, namespaceAliases } = extractTsJsImports(clean);
-    const trackedSymbols = new Set<string>(localAliasToImported.keys());
-    const callSites = extractCallSites(clean, trackedSymbols, namespaceAliases);
+    const callSites = extractCallSites(clean, localAliasToImported, namespaceAliases);
     return {
       path: normPath,
       language,
@@ -1529,8 +1616,13 @@ export function detectCrossFileCallConflicts(
       continue;
     }
 
-    for (const symName of importedNames) {
-      if (symName === '*') continue;
+    const symbols = new Set(importedNames);
+    if (symbols.delete('*')) {
+      for (const call of callerContract.callSites) {
+        if (call.specifier === specifier) symbols.add(call.callee);
+      }
+    }
+    for (const symName of symbols) {
       const exported = providerExports.get(symName);
       if (!exported) {
         conflicts.push({
@@ -1549,7 +1641,9 @@ export function detectCrossFileCallConflicts(
         continue;
       }
 
-      const matchingCalls = callerContract.callSites.filter((c) => c.callee === symName);
+      const matchingCalls = callerContract.callSites.filter(
+        c => c.callee === symName && (c.specifier === undefined || c.specifier === specifier),
+      );
       for (const call of matchingCalls) {
         if (call.argCount < exported.requiredParamCount) {
           conflicts.push({

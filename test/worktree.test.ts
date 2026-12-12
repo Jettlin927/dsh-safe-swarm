@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createSafeSwarmRuntime, OccEngine, SwarmLedger, sha256 } from '../src/index.js';
+import { checkTypeScriptChanges, createSafeSwarmRuntime, OccEngine, SwarmLedger, sha256 } from '../src/index.js';
 import { LocalHost } from '../benchmarks/local-host.js';
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -167,4 +167,106 @@ test('an unreported disk write cannot bypass a protected artifact', t => {
   assert.equal(result.ok, false);
   assert.equal(result.conflictReport.conflicts[0].kind, 'protected_artifact_violation');
   assert.equal(ledger.getCurrentVersion(runId), 1);
+});
+
+test('strict worktree validation rejects a new type error through a re-export but tolerates existing errors', async t => {
+  const { repo, git } = repository(t);
+  const provider = "export const format = (id: number) => String(id);\n";
+  writeFileSync(join(repo, 'tsconfig.json'), JSON.stringify({
+    compilerOptions: { strict: true, skipLibCheck: true, types: [], paths: { '@api': ['./public.ts'] } },
+    include: ['**/*.ts'],
+  }));
+  writeFileSync(join(repo, 'provider.ts'), provider);
+  writeFileSync(join(repo, 'public.ts'), "export { format as render } from './provider';\n");
+  writeFileSync(join(repo, 'view.ts'), "import { render } from '@api';\nexport const text = render(12);\n");
+  writeFileSync(join(repo, 'legacy.ts'), "const outstanding: number = 'old';\n");
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'existing consumer and unrelated failing check');
+
+  const host = new LocalHost(async ({ cwd, label }) => {
+    writeFileSync(join(cwd!, 'provider.ts'), "export const format = (id: string) => id;\n");
+    if (label?.endsWith('coordinated')) {
+      writeFileSync(join(cwd!, 'view.ts'), "import { render } from '@api';\nexport const text = render('12');\n");
+      writeFileSync(join(cwd!, 'legacy.ts'), "\nconst outstanding: number = 'old';\n");
+    }
+    return { summary: 'Update formatter' };
+  });
+  const runtime = createSafeSwarmRuntime(host, { inMemoryOnly: true, isolationMode: 'worktree' });
+  t.after(() => runtime.dispose());
+  const runTask = async (taskId: string) => {
+    const { runId } = runtime.ledger.createRun({ goal: taskId });
+    runtime.ledger.registerTasks(runId, [{ taskId, title: taskId, description: taskId, maxAttempts: 1 }]);
+    runtime.scheduler.dispatchRun(runId, { cwd: repo });
+    await runtime.scheduler.waitForRunIdle(runId);
+    return runId;
+  };
+
+  const rejected = await runTask('single');
+  assert.equal(runtime.ledger.getRun(rejected)?.status, 'failed');
+  assert.equal(runtime.ledger.getCurrentVersion(rejected), 0);
+  assert.equal(readFileSync(join(repo, 'provider.ts'), 'utf8'), provider);
+  const conflicts = runtime.ledger.listTransactions(rejected)[0].conflictReport!.conflicts;
+  assert.equal(conflicts.length, 1);
+  assert.equal(conflicts[0].path, 'view.ts');
+  assert.match(conflicts[0].message, /TS2345/);
+
+  const accepted = await runTask('coordinated');
+  assert.equal(runtime.ledger.getRun(accepted)?.status, 'completed');
+  assert.match(readFileSync(join(repo, 'view.ts'), 'utf8'), /render\('12'\)/);
+
+  runtime.scheduler.updateConfig({ enableStrictContractCheck: false });
+  writeFileSync(join(repo, 'provider.ts'), provider);
+  writeFileSync(join(repo, 'view.ts'), "import { render } from '@api';\nexport const text = render(12);\n");
+  const relaxed = await runTask('disabled');
+  assert.equal(runtime.ledger.getRun(relaxed)?.status, 'completed');
+});
+
+test('project checks include new folders, deleted imports and newer main-workspace consumers', async t => {
+  const { repo, manager } = repository(t);
+  writeFileSync(join(repo, 'tsconfig.json'), JSON.stringify({
+    compilerOptions: { strict: true, skipLibCheck: true, types: [] },
+    include: ['src/**/*.ts'],
+  }));
+  mkdirSync(join(repo, 'src'));
+  writeFileSync(join(repo, 'src/value.ts'), 'export const value = 3;');
+  const { worktreeDir } = await manager.allocateWorktree(repo, 'changes', '1');
+  writeFileSync(join(repo, 'src/consumer.ts'), "import {value} from './value';\nexport const total: number = value;");
+  unlinkSync(join(worktreeDir, 'src/value.ts'));
+  mkdirSync(join(worktreeDir, 'src/new'));
+  writeFileSync(join(worktreeDir, 'src/new/index.ts'), "export const broken: number = 'bad';");
+  writeFileSync(join(worktreeDir, 'ignored.ts'), "const invalid: number = 'excluded';");
+  const ledger = new SwarmLedger();
+  const occ = new OccEngine(ledger);
+  const { runId } = ledger.createRun({ goal: 'validate delta' });
+  ledger.registerTasks(runId, [{ taskId: 'A', title: 'A', description: 'delta' }]);
+  const tx = occ.beginTransaction('W', 'A');
+  const { changedFiles } = await manager.collectDiffAndChangedFiles(worktreeDir);
+  for (const { operation, path } of changedFiles) {
+    const bytes = operation === 'delete' ? undefined : readFileSync(join(worktreeDir, path));
+    occ.recordWrite(tx.txId, path, bytes, 'apply edits', { operation });
+  }
+  const errors = checkTypeScriptChanges(repo, worktreeDir, tx.writeSet);
+  assert.deepEqual(errors.map(e => e.path).sort(), ['src/consumer.ts', 'src/new/index.ts']);
+  assert.ok(errors.some(e => e.message.includes('TS2307')));
+  assert.ok(errors.some(e => e.message.includes('TS2322')));
+  assert.equal(existsSync(join(repo, 'src/new/index.ts')), false);
+  assert.equal(existsSync(join(repo, 'src/value.ts')), true);
+});
+
+test('cleanup ignores unowned directories and worktrees belonging to another repository', async t => {
+  const { repo, manager } = repository(t);
+  const other = repository(t);
+  const unrelated = join(repo, 'local-files');
+  mkdirSync(unrelated);
+  writeFileSync(join(unrelated, 'keep.txt'), 'user file');
+  await manager.cleanupWorktree(repo, unrelated);
+  assert.equal(readFileSync(join(unrelated, 'keep.txt'), 'utf8'), 'user file');
+  const { worktreeDir } = await manager.allocateWorktree(repo, 'A', '1');
+  await manager.cleanupWorktree(other.repo, worktreeDir);
+  assert.equal(manager.getActiveWorktreeCount(), 1);
+  assert.equal(existsSync(worktreeDir), true);
+  await manager.cleanupAll();
+  await manager.cleanupWorktree(repo, worktreeDir);
+  assert.equal(manager.getActiveWorktreeCount(), 0);
+  assert.equal(existsSync(worktreeDir), false);
 });
